@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SmartWatch Companion</string>
+    <string name="status_starting">Starting BLE service…</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_disconnected">Disconnected</string>
+    <string name="status_scanning">Scanning…</string>
+    <string name="status_bluetooth_off">Bluetooth Off</string>
+    <string name="status_bonded_not_found">Watch not paired. Pair first in Bluetooth settings.</string>
+
+    <string name="btn_retry">Retry Connection</string>
+    <string name="btn_force_rescan">Rescan</string>
+    <string name="btn_connect_bonded">Connect Paired Watch</string>
+    <string name="btn_open_bluetooth">Open Bluetooth Settings</string>
+    <string name="btn_enable_notif">Open Notification Settings</string>
+    <string name="btn_test">Send Test to Watch</string>
+    <string name="btn_sync_settings">Sync All to Watch</string>
+
+    <string name="notif_warning_title">Notification Access Required</string>
+    <string name="notif_warning_body">Tap to enable so notifications can be forwarded to your watch.</string>
+
+    <string name="connection_title">Watch Connection</string>
+    <string name="settings_watch_title">Watch Settings</string>
+    <string name="settings_health_title">Health &amp; Fitness</string>
+    <string name="settings_display_title">Display &amp; Vibration</string>
+    <string name="settings_dnd_title">Do Not Disturb</string>
+    <string name="filter_title">Notification Filters</string>
+    <string name="actions_title">Actions</string>
+    <string name="troubleshoot_title">Troubleshooting</string>
+    <string name="last_notification_title">Last Notification</string>
+    <string name="no_notifications">No notifications yet</string>
+
+    <string name="debug_hint">Sends a test notification — watch must be connected.</string>
+</resources>

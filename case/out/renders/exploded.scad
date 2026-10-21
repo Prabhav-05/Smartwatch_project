@@ -1,0 +1,13 @@
+translate([0, 0, 52]) color([0.8, 0.8, 0.84, 1.0]) import("C:/Users/CHERRY/OneDrive/Documents/Prabhav/Smartwatch project/case/out/parts/body.stl", convexity=10);
+translate([0, 0, -14]) color([0.35, 0.35, 0.4, 1.0]) import("C:/Users/CHERRY/OneDrive/Documents/Prabhav/Smartwatch project/case/out/parts/back.stl", convexity=10);
+translate([0, 0, 7]) color([1.0, 0.5, 0.0, 1.0]) import("C:/Users/CHERRY/OneDrive/Documents/Prabhav/Smartwatch project/case/out/parts/cap.stl", convexity=10);
+translate([0, 0, 7]) color([1.0, 0.5, 0.0, 1.0]) import("C:/Users/CHERRY/OneDrive/Documents/Prabhav/Smartwatch project/case/out/parts/cap2.stl", convexity=10);
+translate([0, 0, 30]) color([0.1, 0.1, 0.1, 1.0]) import("C:/Users/CHERRY/OneDrive/Documents/Prabhav/Smartwatch project/case/out/parts/display.stl", convexity=10);
+translate([0, 0, 7]) color([0.9, 0.7, 0.1, 1.0]) import("C:/Users/CHERRY/OneDrive/Documents/Prabhav/Smartwatch project/case/out/parts/antenna.stl", convexity=10);
+translate([0, 0, 14]) color([0.2, 0.6, 0.2, 1.0]) import("C:/Users/CHERRY/OneDrive/Documents/Prabhav/Smartwatch project/case/out/parts/xiao.stl", convexity=10);
+translate([0, 0, 14]) color([0.6, 0.2, 0.6, 1.0]) import("C:/Users/CHERRY/OneDrive/Documents/Prabhav/Smartwatch project/case/out/parts/mpu.stl", convexity=10);
+translate([0, 0, 0]) color([0.85, 0.5, 0.1, 1.0]) import("C:/Users/CHERRY/OneDrive/Documents/Prabhav/Smartwatch project/case/out/parts/battery.stl", convexity=10);
+translate([0, 0, 0]) color([0.3, 0.7, 0.4, 1.0]) import("C:/Users/CHERRY/OneDrive/Documents/Prabhav/Smartwatch project/case/out/parts/perfboard.stl", convexity=10);
+translate([0, 0, 0]) color([0.6, 0.6, 0.6, 1.0]) import("C:/Users/CHERRY/OneDrive/Documents/Prabhav/Smartwatch project/case/out/parts/motor.stl", convexity=10);
+translate([0, 0, 7]) color([0.9, 0.2, 0.2, 1.0]) import("C:/Users/CHERRY/OneDrive/Documents/Prabhav/Smartwatch project/case/out/parts/button.stl", convexity=10);
+translate([0, 0, 7]) color([0.9, 0.2, 0.2, 1.0]) import("C:/Users/CHERRY/OneDrive/Documents/Prabhav/Smartwatch project/case/out/parts/button2.stl", convexity=10);

@@ -1,0 +1,31 @@
+# macOS metadata (created when the USB drive is written from the Mac)
+.DS_Store
+._*
+
+# Android build output and per-machine files
+android/**/build/
+android/**/.gradle/
+android/**/.idea/
+android/**/local.properties
+*.apk
+*.zip
+
+# Firmware secrets, PlatformIO output and host-test binaries
+firmware/**/secrets.h
+firmware/.pio/
+firmware/test/test_protocol
+firmware/test/test_protocol.exe
+firmware/preview/obj/
+firmware/preview/out/
+firmware/preview/preview
+firmware/preview/preview.exe
+
+# Battery test output (tools/battery_test)
+tools/battery_test/*.csv
+tools/battery_test/*.log
+
+# Editor / AI-tool metadata and Python caches
+.cursor/
+.freebuff/
+__pycache__/
+*.pyc

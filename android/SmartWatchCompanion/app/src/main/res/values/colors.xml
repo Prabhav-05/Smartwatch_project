@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ===== Deep night / modern dark theme ===== -->
+    <color name="bg_elevated_0">#0B0B10</color>
+    <color name="bg_elevated_1">#14141F</color>
+    <color name="bg_elevated_2">#1C1C2B</color>
+    <color name="bg_elevated_3">#25253A</color>
+    <color name="bg_surface">#171725</color>
+
+    <color name="card_bg">#171725</color>
+    <color name="card_border">#2A2A3E</color>
+    <color name="card_warning_bg">#2B1A0D</color>
+    <color name="divider">#232335</color>
+
+    <!-- Text -->
+    <color name="text_primary">#F5F5FF</color>
+    <color name="text_secondary">#9A9ABA</color>
+    <color name="text_tertiary">#676787</color>
+
+    <!-- Brand accent — electric indigo -->
+    <color name="accent_primary">#7C5CFF</color>
+    <color name="accent_primary_alt">#9B84FF</color>
+    <color name="accent_primary_dim">#3A2F77</color>
+    <color name="accent_secondary">#3DDC97</color>
+    <color name="accent_secondary_dim">#1F5F45</color>
+    <color name="accent_tertiary">#F7B32B</color>
+
+    <!-- Status -->
+    <color name="status_connected">#3DDC97</color>
+    <color name="status_disconnected">#FF5C7A</color>
+    <color name="status_scanning">#F7B32B</color>
+    <color name="status_error">#FF5C7A</color>
+    <color name="status_info">#5EC8FF</color>
+
+    <!-- Dot colors -->
+    <color name="dot_connected_color">#3DDC97</color>
+    <color name="dot_disconnected_color">#FF5C7A</color>
+    <color name="dot_scanning_color">#F7B32B</color>
+
+    <!-- Warning / error -->
+    <color name="warning_text">#FFD166</color>
+    <color name="warning_bg">#3A2D0C</color>
+    <color name="error_bg">#3B1320</color>
+    <color name="error_text">#FF8599</color>
+
+    <!-- Material theme baseline -->
+    <color name="purple_200">#9B84FF</color>
+    <color name="purple_500">#7C5CFF</color>
+    <color name="purple_700">#5640C9</color>
+    <color name="teal_200">#3DDC97</color>
+    <color name="teal_700">#238C5F</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive launcher icon — foreground layer (watch face icon) -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Watch bezel circle -->
+    <path
+        android:fillColor="#7C6FFF"
+        android:pathData="M54,10 A44,44 0 1,1 53.999,10 Z" />
+
+    <!-- Watch face white circle -->
+    <path
+        android:fillColor="#1A1A24"
+        android:pathData="M54,18 A36,36 0 1,1 53.999,18 Z" />
+
+    <!-- Hour hand -->
+    <path
+        android:fillColor="#F0F0FF"
+        android:strokeWidth="3"
+        android:strokeColor="#F0F0FF"
+        android:pathData="M54,30 L54,54" />
+
+    <!-- Minute hand -->
+    <path
+        android:fillColor="#F0F0FF"
+        android:strokeWidth="2"
+        android:strokeColor="#F0F0FF"
+        android:pathData="M54,54 L68,48" />
+
+    <!-- Center dot -->
+    <path
+        android:fillColor="#7C6FFF"
+        android:pathData="M54,52 A2,2 0 1,1 53.999,52 Z" />
+
+    <!-- BLE indicator dot (top right) -->
+    <path
+        android:fillColor="#3DFF8F"
+        android:pathData="M76,32 A4,4 0 1,1 75.999,32 Z" />
+
+</vector>
