@@ -362,8 +362,8 @@ class NotificationService : NotificationListenerService() {
             val app = appLabel(sbn.packageName)
             Log.d(TAG, "Incoming call: $caller ($app)")
             bleManager?.sendCall(caller, app)
-        } else if (activeCall?.key == sbn.key) {
-            endCall()  // answered: the same notification turned into an ongoing call
+        } else if (activeCall?.key == sbn.key && isAnsweredOrOngoing(n)) {
+            endCall()  // answered: the same notification clearly became an active call
         }
         return true
     }
@@ -373,6 +373,27 @@ class NotificationService : NotificationListenerService() {
             return n.extras.getInt(Notification.EXTRA_CALL_TYPE) == Notification.CallStyle.CALL_TYPE_INCOMING
         }
         return n.fullScreenIntent != null  // older dialers: only the ringing screen is full-screen
+    }
+
+    /**
+     * Returns true only when the notification has *positively* transitioned to
+     * an answered or screened call — not just because incoming extras are absent.
+     *
+     * On Android 12+ we trust [Notification.EXTRA_CALL_TYPE] explicitly.
+     * On older versions we require both [Notification.FLAG_ONGOING_EVENT] (the
+     * call is active) and the absence of a fullScreenIntent (the ringing UI is
+     * gone), to avoid false positives during the brief window between re-posts
+     * where extras haven't been populated yet.
+     */
+    private fun isAnsweredOrOngoing(n: Notification): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && n.extras.containsKey(Notification.EXTRA_CALL_TYPE)) {
+            val type = n.extras.getInt(Notification.EXTRA_CALL_TYPE)
+            return type == Notification.CallStyle.CALL_TYPE_ONGOING ||
+                   type == Notification.CallStyle.CALL_TYPE_SCREENING
+        }
+        // Pre-12 fallback: an answered call becomes an ongoing notification
+        // without a full-screen intent.
+        return n.flags and Notification.FLAG_ONGOING_EVENT != 0 && n.fullScreenIntent == null
     }
 
     private fun callerName(n: Notification): String {
