@@ -1,32 +1,72 @@
 # DIY Smartwatch
 
-A complete open-source DIY smartwatch built on the **Seeed XIAO ESP32C3**. It
-forwards notifications over Bluetooth LE, gets time and weather from the
-phone, controls media, and counts steps. It sleeps between events, so a
-450 mAh battery lasts days instead of hours.
+A DIY smartwatch built on the **Seeed XIAO ESP32C3**, with a 128 × 96 grayscale OLED, a Bluetooth companion for Android, and a printable case. See notifications, directions, and calendar events on your wrist, or use the watch offline for steps, timers, and games.
+
+[Download the Android app and firmware](https://github.com/Prabhav-05/Smartwatch_project/releases/tag/build-2026-11-27) · [Build and pair](#quick-start) · [Watch gallery](#watch-gallery) · [Hardware](#hardware)
+
+## Watch gallery
+
+**Digital · Minimal · Classic · Bold** (left to right, top to bottom)
+
+![Four firmware-rendered watch faces: Digital, Minimal, Classic, and Bold](firmware/preview/screens/watchfaces.png)
+
+<details>
+<summary>Always-on variants</summary>
+
+![Low-brightness always-on variants of all four watch faces](firmware/preview/screens/aod-watchfaces.png)
+
+</details>
+
+<details>
+<summary>Alerts, weather, steps, media, camera, and find phone</summary>
+
+![Six watch pages showing alerts, weather, steps, media, camera, and find phone](firmware/preview/screens/pages.png)
+
+</details>
+
+<details>
+<summary>Agenda, brightness, directions, and reminders</summary>
+
+![Watch screens for agenda browsing and brightness settings](firmware/preview/screens/agenda_brightness.png)
+
+![Turn-by-turn directions and notification, timer, and movement alerts](firmware/preview/screens/directions-alerts.png)
+
+</details>
+
+<details>
+<summary>Arcade</summary>
+
+![Games launcher and gameplay for Tilt Maze, Snake, and Flappy Bird](firmware/preview/screens/games.png)
+
+</details>
+
+The previews come from the firmware simulator and use demo data.
 
 ## Features
 
 | Feature | Details |
 |---|---|
 | **Time** | Set by the phone over BLE on every connect and every 6 h. Kept through light and deep sleep. A DS3231 is optional. |
-| **10-page UI** | Clock → Alerts → Agenda → Weather → Steps → Music → Timer → Stopwatch → Camera → Find phone. Two buttons; double-press the top one to get home. |
+| **12-page UI** | Clock → Alerts → Agenda → Weather → Steps → Music → Timer → Stopwatch → Camera → Find phone → Games → Brightness. Bottom from Clock opens Brightness. Two buttons; double-press the top one to get home outside the arcade. |
+| **Games** | Tilt Maze, wrapping Snake, and Flappy Bird run locally, with saved best times/scores. Calls and notifications pause play. See [game controls](docs/GAMES.md). |
 | **Watchfaces** | 4 styles (Digital / Minimal / Classic / Bold), switchable on the watch or from the app |
-| **Always-on display** | Smart / Always / Off, with an AOD design per watch face. Smart turns the panel off at night (the DND window) and when the watch lies still. Pixel shift against burn-in. |
+| **Always-on display** | Smart / Always / Off, with an AOD design per watch face. Both AOD modes turn off after 10 minutes without physical movement; notification wakeups do not reset that timer. Smart also turns off during DND hours. Pixel shift against burn-in. |
 | **Directions** | Google Maps' next turn on the watch face while you navigate: arrow, distance, instruction, ETA |
-| **Agenda** | Your next calendar events, from the phone's calendars |
+| **Agenda** | Today and tomorrow with full-day browsing, calendar selection, occurrence deduplication, atomic window updates and offline status. Hold top to browse. |
+| **Brightness** | Last page: hold top +5, hold bottom −5; keep holding to repeat every 250 ms. Saved base with optional noon +15% / evening −20% schedule, smooth transitions and phone/watch sync. See [update details](docs/AGENDA_BRIGHTNESS_UPDATE.md). |
 | **Timer, stopwatch, move reminder** | A countdown with presets, a stopwatch with tenths, and a "time to move" nudge after 50 min of sitting (daytime only) |
 | **Gestures** | Flick your wrist out and back to dismiss a notification or skip a song |
 | **Screen-flash alerts** | No vibration motor fitted, so notifications, calls and alerts flash the screen instead |
 | **Bluetooth updates** | Install a new `firmware.bin` from the phone app, no cable |
 | **Raise to wake** | Lights the screen when you turn your wrist to read it, and turns it off again when you lower it. It learns the position from your button presses. |
 | **Notifications** | The Android app forwards WhatsApp, Gmail and other apps. Bursts are merged and DND is respected. Missed ones are held while the watch is away. |
-| **Calls** | Incoming phone and WhatsApp calls show the caller full-screen. Hold the bottom button to decline. Missed calls land in Alerts. |
+| **Calls** | Incoming phone and WhatsApp calls show the caller full-screen. Answering ends the call flash. Contacts permission lets the app prefer saved names when the dialer supplies a number/contact URI; Phone permission supplies cellular call-state updates. Hold bottom to decline. Missed calls land in Alerts. |
 | **Media / camera / find phone** | Now playing with play/pause and next, a remote shutter, and ring the phone |
 | **Pedometer** | MPU6050 step counting with a daily goal. Steps only count in a steady walking rhythm, so typing and gestures don't add any. Tunable on recorded sessions ([docs/POWER.md](docs/POWER.md)). |
 | **Weather** | The phone fetches it and pushes it to the watch every 30 min |
 | **Battery** | Automatic light sleep, an event-driven firmware, and deep sleep when not worn. See [docs/POWER.md](docs/POWER.md). |
 | **History** | The app charts the last 7 days of steps and 48 h of watch battery |
+| **Android companion UI** | Today, Activity, Watch and Settings destinations; light/dark/system themes, optional wallpaper colors, organized device controls and adaptive layouts. See [redesign details](docs/ANDROID_UI_REDESIGN.md). |
 
 ---
 
@@ -55,6 +95,7 @@ Smartwatch project/
 │   └── preview/                  ← Render every screen to PNG on a PC
 ├── android/SmartWatchCompanion/  ← Open this in Android Studio
 ├── case/                         ← Parametric CadQuery case
+├── mac/                          ← Optional macOS media companion
 └── docs/
     ├── POWER.md      ← Battery life: research, design, measuring
     ├── WIRING.md     ← GPIO table + motor circuit
@@ -64,7 +105,17 @@ Smartwatch project/
 
 ---
 
-## Quick Start
+## Quick start
+
+The [private release](https://github.com/Prabhav-05/Smartwatch_project/releases/tag/build-2026-11-27) contains these two files:
+
+| Download | Use |
+|---|---|
+| `SmartWatchCompanion-1.4.0-debug.apk` | Install on Android 10 or newer. This is a debug build for sideloading. |
+| `firmware.bin` | Update an already configured watch from **Watch → Firmware update** in the companion. For a first USB flash, use PlatformIO below. |
+
+Access to the repository is required to download the files.
+
 
 ### Step 1 — Build and flash the firmware
 
@@ -79,26 +130,40 @@ pio run -e xiao -t upload     # first build recompiles the Arduino core: be pati
 pio device monitor            # serial log, 115200
 ```
 
+The build output is `firmware/.pio/build/xiao/firmware.bin` with the default PlatformIO build directory.
+
 If the computer doesn't see the watch, hold **both buttons for 2 s** ("USB
 mode") and try again. The USB port only works while the chip is awake.
 
 ### Step 2 — Build the Android app
 
 1. Open `android/SmartWatchCompanion/` in Android Studio
-2. Build → Run on your Android 10+ phone
+2. Build and run on an Android 10+ phone, or run `./gradlew assembleDebug` with JDK 17 and Android SDK 34. The APK is at `app/build/outputs/apk/debug/app-debug.apk`.
 3. Grant **Bluetooth** permissions when prompted
 4. Go to **Settings → Notifications → Notification access** and enable **SmartWatch Companion**
 
 ### Step 3 — Pair
 
-The app finds the watch on its own. Once it's connected, it pushes the time,
-weather, settings and media to the watch.
+Open the companion and turn on Bluetooth. For first-time pairing, hold both watch buttons for two seconds to open the pairing window, then use **Watch → Connection** if the app hasn’t found the watch. Once connected, the app syncs time, weather, settings, and media.
+
+Notification access enables forwarded notifications, media metadata, and directions. Grant calendar and camera access from the relevant feature screen if you use those features.
+
+## Android and Mac companions
+
+On Android, **Today** shows connection, activity, and weather. **Activity** shows history and goals. **Watch** has display, agenda, camera, connection, and firmware controls. **Settings** contains notification filters, quiet hours, weather location, and troubleshooting.
+
+The optional macOS companion sends now-playing information and receives media controls. See [macOS setup](mac/README.md).
 
 ---
 
 ## Hardware
 
-See [docs/WIRING.md](docs/WIRING.md) for full circuit details.
+See the [wiring guide](docs/WIRING.md) and [printable case files](case/README.md).
+
+<p>
+  <img src="case/out/renders/assembled.png" width="44%" alt="Assembled 3D printed watch case rendering">
+  <img src="case/out/renders/exploded.png" width="44%" alt="Exploded view of the watch case">
+</p>
 
 | Component | Connection |
 |---|---|
@@ -121,7 +186,7 @@ See [docs/WIRING.md](docs/WIRING.md) for full circuit details.
 | **Both** | — | 2 s: USB mode (stays awake 10 min for flashing) |
 
 When the screen is asleep, the first press only wakes it. Any press dismisses
-a notification popup, and so does a shake.
+a notification popup, and so does a shake. Double-press the top button to return to the clock outside the arcade.
 
 ---
 
@@ -149,7 +214,7 @@ cd android/SmartWatchCompanion && ./gradlew testDebugUnitTest  # Android JVM tes
 | Item | Default | Where to change |
 |---|---|---|
 | Screen | 5 s bright, 2 s dim, then AOD/off | App → Screen timeout (`DEFAULT_DISPLAY_DIM_TIMEOUT_MS`) |
-| Brightness | 70 % | App → Display |
+| Brightness | 70 % base; time-based schedule on | App → Display or watch's last page |
 | AOD | Smart | App → Display |
 | Deep sleep | still 30 min (10 min in DND hours) | `config.h` → `OFFWRIST_SLEEP_MS`, `NIGHT_SLEEP_MS` |
 | Notification popup | 8 s | `config.h` → `NOTIFICATION_TIMEOUT_MS` |

@@ -10,14 +10,35 @@ import csv
 import glob
 import os
 import sys
+import re
+from pathlib import Path
+from functools import lru_cache
 
-MV = [3270, 3610, 3690, 3710, 3730, 3750, 3770, 3790, 3800, 3820, 3840,
-      3850, 3870, 3910, 3950, 3980, 4020, 4080, 4110, 4150, 4200]
-PCT = list(range(0, 101, 5))
+HEADER = Path(__file__).resolve().parents[2] / "firmware" / "smartwatch" / "protocol_parse.h"
+
+
+@lru_cache(maxsize=1)
+def load_curve():
+    """Read the firmware's actual table instead of maintaining a divergent copy."""
+    source = HEADER.read_text(encoding="utf-8")
+    function = source.split("inline int lipoPercentFromMv", 1)[1]
+    values = {}
+    for name in ("MV", "PCT"):
+        match = re.search(r"\b" + name + r"\[\]\s*=\s*\{([^}]+)\}", function)
+        if not match:
+            raise ValueError(f"Firmware battery table {name} not found in {HEADER}")
+        values[name] = [int(v) for v in re.findall(r"-?\d+", match.group(1))]
+    mv, pct = values["MV"], values["PCT"]
+    if len(mv) != len(pct) or len(mv) < 2 or any(a >= b for a, b in zip(mv, mv[1:])):
+        raise ValueError("Invalid firmware battery calibration table")
+    return mv, pct
+
+
 SETTLE_H = 1.0
 
 
 def soc(mv):
+    MV, PCT = load_curve()
     if mv <= MV[0]:
         return 0.0
     if mv >= MV[-1]:
@@ -30,7 +51,13 @@ def soc(mv):
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    path = sys.argv[1] if len(sys.argv) > 1 else max(glob.glob(os.path.join(here, "v3_*.csv")), key=os.path.getmtime)
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return
+    candidates = glob.glob(os.path.join(here, "*.csv"))
+    if len(sys.argv) <= 1 and not candidates:
+        raise SystemExit("No battery CSV found; pass a battery_test.py output file")
+    path = sys.argv[1] if len(sys.argv) > 1 else max(candidates, key=os.path.getmtime)
     rows = [r for r in csv.DictReader(open(path)) if r["battery_mv"] not in ("", "0")]
     if len(rows) < 2:
         sys.exit("not enough data yet")
@@ -48,6 +75,8 @@ def main():
     mt = sum(x for x, _ in use) / n
     ms = sum(y for _, y in use) / n
     sxx = sum((x - mt) ** 2 for x, _ in use)
+    if not sxx:
+        raise SystemExit("Samples need distinct elapsed times for a drain estimate")
     slope = sum((x - mt) * (y - ms) for x, y in use) / sxx  # % per hour (negative)
     last = rows[-1]
     print(f"  drain {-slope:.2f} %/h over the last {use[-1][0] - use[0][0]:.1f} h")

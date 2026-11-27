@@ -31,3 +31,8 @@ void buttonSetup();
 
 // Next queued event, or BUTTON_NONE. Call every loop().
 ButtonEvent buttonTick();
+
+// Nonzero only for a currently held, debounced single-button long press.
+// Low bits identify top (1) / bottom (2); upper bits identify this press, so
+// releasing/repressing cannot continue an earlier hold. Raw release cancels it.
+uint32_t buttonHoldToken();

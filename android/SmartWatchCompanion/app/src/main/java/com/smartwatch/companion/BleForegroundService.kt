@@ -21,6 +21,8 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -29,12 +31,15 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.coroutines.coroutineContext
 
 /**
  * Keeps the BLE link to the watch alive and makes the phone the watch's data
@@ -77,6 +82,7 @@ class BleForegroundService : Service() {
         override fun onReceive(context: Context, intent: Intent) {
             Log.d(TAG, "Time/zone changed — pushing TIME")
             pushTime()
+            serviceScope.launch { pushAgenda() }
         }
     }
 
@@ -85,6 +91,15 @@ class BleForegroundService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob() + errorHandler)
     private var rssiJob: Job? = null
     private var periodicJob: Job? = null
+    private var agendaPeriodicJob: Job? = null
+    private val agendaMutex = Mutex()
+    private val agendaCache = arrayOfNulls<AgendaModel.Day>(2)
+    private data class AgendaSelection(var cursor: Int = 0, var identity: Long = 0, var start: Long = 0)
+    private val agendaSelection = arrayOf(AgendaSelection(65535), AgendaSelection())
+    private val agendaId = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis() and 0x3fffffffL)
+    @Volatile private var brightnessRevision: Long? = null
+    @Volatile private var brightnessReady: CompletableDeferred<Unit>? = null
+    private val brightnessMutex = Mutex()
     private val weatherMutex = Mutex()
     private lateinit var settingsManager: SettingsManager
 
@@ -122,9 +137,13 @@ class BleForegroundService : Service() {
         registerSystemReceiver(timeReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_TIME_CHANGED)
             addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_DATE_CHANGED)
         })
 
         observeSettings()
+        serviceScope.launch {
+            settingsManager.calendarIdsFlow.distinctUntilChanged().collectLatest { pushAgenda() }
+        }
         registerCalendarObserver()
         bleManager?.startScan()
     }
@@ -132,7 +151,7 @@ class BleForegroundService : Service() {
     private fun registerCalendarObserver() {
         if (calendarObserverRegistered || !CalendarSync.hasPermission(this)) return
         try {
-            contentResolver.registerContentObserver(CalendarContract.Events.CONTENT_URI, true, calendarObserver)
+            contentResolver.registerContentObserver(CalendarContract.CONTENT_URI, true, calendarObserver)
             calendarObserverRegistered = true
         } catch (e: Exception) {
             Log.w(TAG, "Calendar observer failed: ${e.message}")
@@ -164,6 +183,13 @@ class BleForegroundService : Service() {
             connectionDetailCallback?.invoke("Looking for your watch…")
             stopRssiPolling()
             periodicJob?.cancel()
+            agendaPeriodicJob?.cancel()
+            brightnessRevision = null
+        }
+
+        override fun onProtocolError(reason: String) {
+            connectionDetailCallback?.invoke(reason)
+            updateNotification(reason)
         }
 
         override fun onScanning() {
@@ -209,6 +235,7 @@ class BleForegroundService : Service() {
                     val steps = WatchProtocol.readUInt32LE(payload, 1)
                     if (steps >= 0) serviceScope.launch {
                         settingsManager.setWatchSteps(steps.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), today())
+                        HealthStepSync.sync(ctx)
                     }
                 }
                 WatchProtocol.Cmd.SYNC_REQUEST -> {
@@ -216,6 +243,29 @@ class BleForegroundService : Service() {
                     serviceScope.launch {
                         pushAgenda()
                         refreshWeather(force = true)
+                    }
+                }
+                WatchProtocol.Cmd.AGENDA_WINDOW -> if (payload.size >= 4) {
+                    val day = payload[1].toInt() and 255
+                    val cursor = (payload[2].toInt() and 255) or ((payload[3].toInt() and 255) shl 8)
+                    val identity = if (payload.size >= 12) WatchProtocol.readUInt32LE(payload, 4) else 0
+                    val start = if (payload.size >= 12) WatchProtocol.readUInt32LE(payload, 8) else 0
+                    val fetch = payload.size < 13 || payload[12].toInt() != 0
+                    if (day in 0..1) serviceScope.launch {
+                        agendaMutex.withLock { agendaSelection[day] = AgendaSelection(cursor, identity, start) }
+                        if (fetch) pushAgenda(force = false, onlyDay = day)
+                    }
+                }
+                WatchProtocol.Cmd.BRIGHTNESS -> if (payload.size >= 8) {
+                    val revision = WatchProtocol.readUInt32LE(payload, 4)
+                    brightnessRevision = revision
+                    serviceScope.launch {
+                        brightnessMutex.withLock {
+                            if (brightnessRevision != revision) return@withLock
+                            if (payload[3].toInt() != 0) settingsManager.acceptWatchBrightness(payload[1].toInt() and 255, payload[2].toInt() != 0)
+                            pushBrightness(settingsManager.watchSettingsFlow.first())
+                            brightnessReady?.complete(Unit)
+                        }
                     }
                 }
                 WatchProtocol.Cmd.WATCHFACE -> if (payload.size >= 2) {
@@ -234,11 +284,17 @@ class BleForegroundService : Service() {
         serviceScope.launch {
             delay(600)  // let notifications subscription settle
             pushTime()
+            if (bleManager?.supportsBrightness == true) {
+                val ready = CompletableDeferred<Unit>(); brightnessReady = ready
+                bleManager?.sendRaw("BGET")
+                withTimeoutOrNull(2500) { ready.await() }
+            }
             pushConfig()
             pushPhoneBattery()
             pushCachedWeather()
             NotificationService.instance?.pushMediaState(force = true)
-            NotificationService.instance?.pushNavigationState()
+            withContext(Dispatchers.Main) { NotificationService.instance?.pushNavigationState() }
+            NotificationService.instance?.pushCallState()
             registerCalendarObserver()  // the permission may have come since
             pushAgenda()
             bleManager?.sendCommand(WatchProtocol.TAG_REQUEST)  // steps + watchface back
@@ -246,13 +302,22 @@ class BleForegroundService : Service() {
             val age = System.currentTimeMillis() - settingsManager.weatherCacheTimeFlow.first()
             if (age > WEATHER_MAX_AGE_ON_CONNECT_MS) refreshWeather(force = true)
         }
+        agendaPeriodicJob?.cancel()
+        agendaPeriodicJob = serviceScope.launch {
+            while (isActive) {
+                delay(5 * 60_000L)
+                withContext(Dispatchers.Main) { NotificationService.instance?.pushNavigationState() }
+                pushTime()
+                pushAgenda()
+            }
+        }
         periodicJob?.cancel()
         periodicJob = serviceScope.launch {
             var lastTimeSync = System.currentTimeMillis()
             while (isActive) {
                 delay(WEATHER_REFRESH_MS)
                 refreshWeather(force = true)
-                pushAgenda()  // past events drop off, tomorrow's come in
+                pushAgenda()
                 if (System.currentTimeMillis() - lastTimeSync >= TIME_RESYNC_MS) {
                     pushTime()
                     lastTimeSync = System.currentTimeMillis()
@@ -267,14 +332,43 @@ class BleForegroundService : Service() {
 
     private suspend fun pushConfig() {
         val s = settingsManager.watchSettingsFlow.first()
-        bleManager?.sendRaw(WatchProtocol.config(s))
+        pushSettings(s)
+    }
+    private fun pushBrightness(s: WatchSettings) {
+        if (bleManager?.supportsBrightness == true) {
+            val revision = brightnessRevision
+            if (revision == null) bleManager?.sendRaw("BGET")
+            else bleManager?.sendRaw("BRIGHT|$revision|${s.brightness}|${if (s.autoBrightness) 1 else 0}")
+        }
+    }
+    private fun pushSettings(s: WatchSettings) {
+        pushBrightness(s)
+        bleManager?.sendRaw(WatchProtocol.config(s, managedBrightness = bleManager?.supportsBrightness == true))
     }
 
-    /** Next calendar events for the Agenda page (nothing without permission:
-     *  the watch then says it's waiting for the phone). */
-    private fun pushAgenda() {
-        if (!CalendarSync.hasPermission(this) || bleManager?.isReady != true) return
-        CalendarSync.messages(this).forEach { bleManager?.sendRaw(it) }
+    /** Full local days, committed on the watch only after all window items arrive. */
+    private suspend fun pushAgenda(force: Boolean = true, onlyDay: Int? = null) {
+        val manager = bleManager ?: return
+        if (!manager.isReady) return
+        if (!manager.supportsAgenda) {
+            if (CalendarSync.hasPermission(this)) CalendarSync.messages(this, settingsManager.calendarIdsFlow.first()).forEach(manager::sendRaw)
+            return
+        }
+        agendaMutex.withLock {
+            val selected = settingsManager.calendarIdsFlow.first()
+            for (day in (if (onlyDay == null) listOf(0, 1) else listOf(onlyDay))) {
+                val date = java.time.LocalDate.now().plusDays(day.toLong())
+                val old = agendaCache[day]
+                val dayChanged = old != null && (old.date != date || old.zone != java.time.ZoneId.systemDefault())
+                if (dayChanged) agendaSelection[day] = AgendaSelection(if (day == 0) 65535 else 0)
+                val data = if (force || old == null || dayChanged || old.status != 0 || !CalendarSync.hasPermission(this))
+                    CalendarSync.loadDay(this, day, selected).also { agendaCache[day] = it } else old
+                coroutineContext.ensureActive() // a superseded provider query must not enqueue an older snapshot
+                val selection = agendaSelection[day]
+                val id = agendaId.incrementAndGet() and 0x7fffffffL
+                manager.sendAgendaWindow(day, data.messages(id, day, selection.cursor, selection.identity, selection.start))
+            }
+        }
     }
 
     /** The app just got calendar access: start watching and send it now. */
@@ -342,7 +436,7 @@ class BleForegroundService : Service() {
                 lastSeen = s
                 val locationChanged = prev.lat != s.lat || prev.lon != s.lon
                 if (bleManager?.isReady == true) {
-                    bleManager?.sendRaw(WatchProtocol.config(s))
+                    pushSettings(s)
                     if (locationChanged) refreshWeather(force = true)
                 } else if (locationChanged) {
                     // Mark the cache stale so the next connect fetches the new place.
@@ -371,6 +465,7 @@ class BleForegroundService : Service() {
         super.onDestroy()
         stopRssiPolling()
         periodicJob?.cancel()
+        agendaPeriodicJob?.cancel()
         serviceScope.cancel()
         try { unregisterReceiver(batteryReceiver) } catch (_: Exception) { }
         try { unregisterReceiver(btStateReceiver) } catch (_: Exception) { }

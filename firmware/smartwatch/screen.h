@@ -32,6 +32,8 @@ enum Page : uint8_t {
   PAGE_STOPWATCH,
   PAGE_CAMERA,
   PAGE_FIND,
+  PAGE_GAMES,
+  PAGE_BRIGHTNESS, // last page: bottom from Clock
   PAGE_COUNT
 };
 
@@ -39,7 +41,9 @@ extern Page currentPage;
 
 // Render if anything changed (no-op otherwise). Call every loop().
 void renderCurrentScreen();
-void markScreenDirty();
+// Background data waits for the next AOD minute. Force only for state entry,
+// panel recovery or an explicit face change.
+void markScreenDirty(bool refreshAod = false);
 bool isScreenDirty();
 
 // Timers: popup timeout, clock seconds, animations. Call every loop().

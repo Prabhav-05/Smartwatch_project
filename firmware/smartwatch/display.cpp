@@ -1,5 +1,6 @@
 #include "display.h"
 #include "battery.h"
+#include "brightness.h"
 #include "clock.h"
 #include "config.h"
 #include "gfx.h"
@@ -7,6 +8,7 @@
 #include "power.h"
 #include "protocol_parse.h"
 #include "screen.h"
+#include "oled_policy.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -15,19 +17,29 @@
 // display.cpp — U8g2 OLED setup, text helpers, dim/AOD state machine
 // =============================================================================
 
-// Full-frame U8g2 canvas. Nominally 128x128 but only the top 96 rows exist on
-// the glass — matches the bench-tested original clock code.
+// GME12896-03 has 128x96 visible pixels but requires the original MIDAS
+// 128-row scan mapping. A 96-row multiplex override clips and shifts the image.
 U8G2_SSD1327_MIDAS_128X128_F_HW_I2C u8g2(U8G2_R0, /* reset= */ U8X8_PIN_NONE);
 
-// Map brightnessPct (0..100) → SSD1327 contrast with a floor so low
-// percentages are still visible. SSD1327 doesn't wake below contrast ~8.
-static uint8_t pctToContrast(uint8_t pct) {
-  if (pct == 0) return 8;
-  if (pct > 100) pct = 100;
-  uint32_t c = 8 + (((uint32_t)pct) * (255 - 8)) / 100U;
-  if (c > 255) c = 255;
-  return (uint8_t)c;
+static uint8_t activeContrast() {
+  return oled::activeContrast(brightnessEffectivePercent(), clockInDndWindow(), batterySaverActive());
 }
+static oled::ContrastRamp contrastRamp;
+static uint8_t contrastSent = 255;
+static bool flashOn = false;
+static uint8_t stateContrast();
+
+static void tickContrast(bool immediate = false) {
+  if (isDisplayOff()) return;
+  const uint32_t now = millis();
+  const uint8_t target = stateContrast();
+  if (immediate) contrastRamp.reset(target, now);
+  else contrastRamp.target(target, now, 180);
+  const uint8_t value = contrastRamp.sample(now);
+  if (value != contrastSent || immediate) { u8g2.setContrast(value); contrastSent = value; }
+  if (contrastRamp.moving(now)) powerWakeWithin(20);
+}
+uint8_t displayCurrentContrast() { return contrastSent; }
 
 // ---- Dim state (declared early: applyBrightness checks it) ------------------
 // States:  BRIGHT (0) → DIM (1) → AOD (2) → OFF (3)
@@ -35,6 +47,8 @@ static uint8_t  dimState       = 0;
 static uint32_t lastActivityMs = 0;
 static uint32_t stateMs[4]     = {0, 0, 0, 0};  // time spent in each state
 static uint32_t stateSinceMs   = 0;
+static uint32_t renderCount    = 0;
+uint32_t displayRenderCount() { return renderCount; }
 
 static void setDimState(uint8_t s) {
   uint32_t now = millis();
@@ -49,10 +63,8 @@ void displayGetStateMs(uint32_t out[4]) {
 }
 
 void applyBrightness() {
-  if (dimState != 0) return;  // DIM/AOD own the contrast until the next wake
-  uint8_t target = pctToContrast(brightnessPct);
-  u8g2.setContrast(target);
-  Serial.printf("[Display] Brightness=%d%% contrast=%d\n", brightnessPct, target);
+  // Updating a slider while asleep never powers the panel on or raises AOD.
+  tickContrast();
 }
 
 // ---- Panel presence ------------------------------------------------------------
@@ -67,10 +79,9 @@ static bool panelAnswers() {
   return Wire.endTransmission() == 0;
 }
 
-static uint8_t dimContrast() {
-  uint8_t c = (uint8_t)((pctToContrast(brightnessPct) * 25U) / 100U);
-  return c < 12 ? 12 : c;
-}
+static uint8_t dimContrast() { return oled::dimContrast(activeContrast()); }
+
+bool displayHealthy() { return panelReady && !gfxPanelFailing(); }
 
 // (Re)initialize the panel and put it back in the dim/AOD machine's state.
 // Not u8g2.begin(): its clear is a few hundred small transfers, and on a bus
@@ -87,10 +98,9 @@ static void panelInit() {
     return;
   }
   panelReady = true;
-  if (dimState == 0) applyBrightness();
-  else if (dimState != 3) u8g2.setContrast(dimState == 2 ? DISPLAY_CONTRAST_AOD : dimContrast());
+  tickContrast(true);
   if (dimState != 3) u8g2.setPowerSave(0);
-  markScreenDirty();
+  markScreenDirty(true);
 }
 
 void displaySetup() {
@@ -114,7 +124,12 @@ void displaySetup() {
 }
 
 void displayClear() { gfxClear(); }
-void displayFlush() { gfxFlush(); }
+void displayFlush() {
+  ++renderCount;
+  // Sparse border pulse leaves most OLED pixels black: no full-screen inversion.
+  if (flashOn && dimState < 2) gfxLayer(GRAY_HI, [&] { u8g2.drawFrame(0, 0, OLED_WIDTH, OLED_HEIGHT); });
+  gfxFlush();
+}
 
 // --- Fonts -------------------------------------------------------------------
 void setFontDigitsXL() { u8g2.setFont(u8g2_font_logisoso42_tn); }
@@ -230,12 +245,12 @@ uint8_t drawWrapped(int x, int y, int maxW, int lineH, const char *s, uint8_t ma
 // =============================================================================
 // Auto-dim state machine — with Always-On Display (AOD)
 // =============================================================================
-// BRIGHT follows the user slider brightnessPct; DIM is 25% of that. When the
+// BRIGHT follows the user slider brightnessPct; DIM is 20% of that. When the
 // idle timeout runs out the screen goes to AOD or OFF depending on aodMode:
 //   OFF    → panel off straight away (raise wrist / press to wake)
 //   SMART  → AOD, but off at night (the app's DND window) or after
 //            SMART_STILL_OFF_MS without movement (watch on a table)
-//   ALWAYS → AOD, off only after ALWAYS_STILL_OFF_MS still (burn-in guard)
+//   ALWAYS → AOD, off after 10 minutes of physical stillness
 // Battery saver forces OFF behaviour. The panel draws next to nothing when off;
 // raise to wake, a button or a notification brings it back.
 
@@ -245,8 +260,12 @@ static uint8_t  aodShiftDir    = 0;
 static uint8_t  aodMinute      = 255;  // minute of the last AOD shift / night check
 
 static uint8_t effectiveAodMode() {
-  if (batterySaverActive()) return AOD_OFF;
-  return aodMode < AOD_MODE_COUNT ? aodMode : (uint8_t)AOD_SMART;
+  uint8_t mode = aodMode < AOD_MODE_COUNT ? aodMode : (uint8_t)AOD_SMART;
+  // Battery saver forces OFF for SMART/OFF, but ALWAYS mode keeps its AOD —
+  // the user explicitly chose always-on and gets the 10-min still-off as the
+  // only power guard. Charging also overrides battery saver for SMART mode.
+  if (batterySaverActive() && mode != AOD_ALWAYS) return AOD_OFF;
+  return mode;
 }
 
 static uint32_t dimAfterMs() {
@@ -263,6 +282,7 @@ static uint32_t aodAfterMs() {
 }
 
 static void enterOff(const char *why) {
+  displayFlashStop();
   screenOnSleep();  // back to the clock for the next wake
   u8g2.setPowerSave(1);
   setDimState(3);
@@ -270,11 +290,12 @@ static void enterOff(const char *why) {
 }
 
 static void enterAod() {
-  u8g2.setContrast(DISPLAY_CONTRAST_AOD);
+  flashOn = false;
   aodMinute = clockNow().minute();
   setDimState(2);
+  tickContrast(true);
   screenOnSleep();  // back to the clock, close any popup
-  markScreenDirty();
+  markScreenDirty(true);
   Serial.println("[Display] AOD — ultra-dim, pixel-shift active");
 }
 
@@ -283,9 +304,11 @@ static void goToSleep() {
   uint8_t mode = effectiveAodMode();
   if (mode == AOD_OFF) {
     enterOff(batterySaverActive() ? "battery saver" : "AOD disabled");
+  } else if (watchCharging) {
+    enterAod();
   } else if (mode == AOD_SMART && clockInDndWindow()) {
     enterOff("night");
-  } else if (mode == AOD_SMART && motionGetIdleTimeMs() >= SMART_STILL_OFF_MS) {
+  } else if (motionGetIdleTimeMs() >= SMART_STILL_OFF_MS) {
     enterOff("not moving");
   } else {
     enterAod();
@@ -294,9 +317,9 @@ static void goToSleep() {
 
 void wakeDisplay() {
   lastActivityMs = millis();
-  motionResetIdleTime();
   uint8_t was = dimState;
   setDimState(0);
+  tickContrast();
   if (was == 3) {
     u8g2.setPowerSave(0);
     applyBrightness();
@@ -323,6 +346,7 @@ void displaySleepSoon() {
 void displayPowerOff() {
   u8g2.setPowerSave(1);
   setDimState(3);
+  displayFlashStop();
 }
 
 void displaySleepNow() {
@@ -334,40 +358,55 @@ void displaySleepNow() {
 static uint8_t  flashPulses = 0;    // per burst
 static uint8_t  flashLeft = 0;      // phases left in this burst (on, off, on, …)
 static bool     flashRepeat = false;
-static bool     flashOn = false;
 static uint32_t flashPhaseMs = 0;
+static DisplayAlertOwner flashOwner = FLASH_NONE;
 
 static uint8_t stateContrast() {
-  return dimState == 0 ? pctToContrast(brightnessPct)
-       : dimState == 1 ? dimContrast() : DISPLAY_CONTRAST_AOD;
+  const uint8_t active = activeContrast();
+  if (dimState >= 2) return oled::aodContrast(active);
+  if (flashOn) return oled::alertContrast(active, clockInDndWindow());
+  return dimState == 0 ? active : oled::dimContrast(active);
 }
 
 static void setFlash(bool on) {
   flashOn = on;
-  gfxPanelInvert(on);
-  u8g2.setContrast(on ? 255 : stateContrast());
+  // Clear any inversion left by an older image/driver recovery.
+  gfxPanelInvert(false);
+  tickContrast();
+  markScreenDirty();
 }
 
-void displayFlash(uint8_t pulses, bool repeat) {
-  if (!vibrationPct || !pulses) return;  // "vibration" 0 in the app: no flash either
+bool displayFlashActive() { return flashLeft || flashRepeat || flashOn; }
+DisplayAlertOwner displayFlashOwner() { return displayFlashActive() ? flashOwner : FLASH_NONE; }
+void displayFlash(uint8_t pulses, bool repeat, DisplayAlertOwner owner) {
+  if (!vibrationPct || !pulses || dimState >= 2) return;
+  if (displayFlashActive() && owner < flashOwner) return;
+  flashOwner = owner;
   flashPulses = pulses;
   flashLeft = (uint8_t)(pulses * 2);
   flashRepeat = repeat;
-  flashPhaseMs = millis() - FLASH_PHASE_MS;  // first blink right away
+  flashPhaseMs = millis() - FLASH_PHASE_MS;
   powerWakeWithin(0);
 }
 
-void displayFlashStop() {
-  flashLeft = 0;
-  flashRepeat = false;
+void displayFlashStop(DisplayAlertOwner owner) {
+  if (owner != FLASH_NONE && owner != flashOwner) return;
+  flashLeft = 0; flashRepeat = false; flashOwner = FLASH_NONE;
   if (flashOn) setFlash(false);
 }
 
 static void tickFlash() {
   if (!flashLeft && !flashRepeat) return;
-  if (dimState >= 2) {  // went to sleep: nothing to see
-    displayFlashStop();
-    return;
+  if (dimState >= 2) {
+    if (flashRepeat) {
+      // A repeating flash (e.g. incoming call) should wake the screen each
+      // burst — don't kill it just because the panel timed out.
+      wakeDisplay();
+    } else {
+      // One-shot flash (e.g. a notification): panel is off, nothing to see.
+      displayFlashStop();
+      return;
+    }
   }
   const uint32_t el = millis() - flashPhaseMs;
   if (flashLeft) {
@@ -390,6 +429,7 @@ static void tickFlash() {
 
 void tickDisplayDim() {
   tickFlash();
+  tickContrast();
 
   // Panel missing, or its pushes failing: probe it every few seconds. A panel
   // that stopped answering lost power (a loose wire) and forgot its setup, so
@@ -397,19 +437,17 @@ void tickDisplayDim() {
   // answers: a bus glitch or a stuck I2C driver, so restart the driver and
   // resend the whole frame.
   if (!panelReady || gfxPanelFailing()) {
+    // A transfer failure can mean the OLED lost power and its configuration.
+    // Reinitialize it on recovery even if it answers the next probe.
+    if (gfxPanelFailing()) panelReady = false;
     if (millis() - panelCheckMs >= 5000) {
       panelCheckMs = millis();
       if (!panelAnswers()) {
         panelReady = false;
       } else {
         if (gfxPanelFailing()) i2cRestart();
-        if (!panelReady) {
-          Serial.println("[Display] Panel answering - initializing it");
-          panelInit();
-        } else {
-          gfxPanelReset();
-          markScreenDirty();
-        }
+        Serial.println("[Display] Panel answering - initializing it");
+        panelInit();
       }
     }
     powerWakeWithin(5000);
@@ -423,8 +461,8 @@ void tickDisplayDim() {
         goToSleep();
       } else if (idle >= dimAfterMs()) {
         uint8_t dimC = dimContrast();
-        u8g2.setContrast(dimC);
         setDimState(1);
+        tickContrast();
         Serial.printf("[Display] Dim (contrast=%d)\n", dimC);
         powerWakeWithin(aodAfterMs() - idle);
       } else {
@@ -441,19 +479,20 @@ void tickDisplayDim() {
       uint8_t mode = effectiveAodMode();
       uint32_t stillLimit = (mode == AOD_ALWAYS) ? ALWAYS_STILL_OFF_MS : SMART_STILL_OFF_MS;
       if (mode == AOD_OFF) {
-        enterOff("battery saver");
+        enterOff(batterySaverActive() ? "battery saver" : "AOD disabled");
         return;
       }
-      if (motionGetIdleTimeMs() >= stillLimit) {
+      if (!watchCharging && motionGetIdleTimeMs() >= stillLimit) {
         enterOff("not moving");
         return;
       }
+      if (!watchCharging) powerWakeWithin(stillLimit - motionGetIdleTimeMs());
       // Once a minute, on the same wakeup as the AOD redraw: night check and
       // pixel shift (AOD_SHIFT_INTERVAL_MS).
       const uint8_t minute = clockNow().minute();
       if (minute != aodMinute) {
         aodMinute = minute;
-        if (mode == AOD_SMART && clockInDndWindow()) {
+        if (mode == AOD_SMART && clockInDndWindow() && !watchCharging) {
           enterOff("night");
           return;
         }

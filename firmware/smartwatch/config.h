@@ -51,13 +51,13 @@
 #define CPU_FREQ_MHZ            80
 #define LOOP_MAX_IDLE_MS        30000   // loop() runs at least this often
 #define BOOT_AWAKE_MS           15000   // no light sleep right after boot (USB flashing)
-#define USB_AWAKE_AFTER_PLUG_MS 120000  // stay awake this long after a charger appears
+#define USB_AWAKE_AFTER_PLUG_MS 10000   // short discovery window after a possible plug-in
 #define USB_HOST_GONE_MS        3000    // host missing this long in a row = unplugged
 #define USB_MODE_MS             600000  // both buttons held: stay awake for USB
 #define USB_MODE_HOLD_MS        2000    // …after holding both buttons this long
 
 // Deep sleep when the watch isn't being worn (no Bluetooth, ~0.5 mA). The top
-// button or picking the watch up wakes it; it reboots straight into the clock.
+// bottom button or picking the watch up (working INT required) wakes it.
 #define OFFWRIST_SLEEP_MS       (30UL * 60UL * 1000UL)  // still this long → deep sleep
 #define NIGHT_SLEEP_MS          (10UL * 60UL * 1000UL)  // …or this long inside the DND window
 #define WORN_DEVIATION_MG       60      // smaller wobbles than this = lying still
@@ -129,6 +129,7 @@
 // full-contrast frames; the app's vibration slider at 0 turns it off.
 #define FLASH_PHASE_MS      140      // each on / off phase of a burst
 #define FLASH_REPEAT_MS     1500     // gap between bursts while a call rings
+#define MOVE_ALERT_TIMEOUT_MS 45000    // move reminder auto-dismiss
 #define ALERT_TIMEOUT_MS    60000    // timer / move alerts close themselves after this
 
 // --- Stopwatch, timer, move reminder (timers.cpp) ------------------------------
@@ -174,6 +175,11 @@
 // (~6.8 s of data), so the ESP32 can sleep and read it in batches instead of
 // waking 25 times a second.
 #define MOTION_SAMPLE_HZ        25
+
+// Tilt Maze axes relative to the OLED. Change these if the MPU board is rotated.
+#define GAME_TILT_SWAP_XY       0
+#define GAME_TILT_INVERT_X      0
+#define GAME_TILT_INVERT_Y      0
 #define MOTION_ACTIVE_READ_MS   250    // batch period while moving / screen on
 #define MOTION_STILL_READ_MS    4000   // batch period while still (FIFO holds 6.8 s)
 #define MOTION_STILL_READ_NOINT_MS 1000 // the same without a working INT wire
@@ -216,7 +222,7 @@
 
 // --- Default user-facing dynamic values (overridden by NVS if present) ------
 #define DEFAULT_VIBRATION_PCT   70   // 0..100%
-#define DEFAULT_BRIGHTNESS_PCT  70   // 0..100%, maps to SSD1327 contrast 8..255 (OLED current scales with it)
+#define DEFAULT_BRIGHTNESS_PCT  70   // 0..100%, perceptual SSD1327 current curve; 0 is minimum readable
 #define DEFAULT_UNITS_IMPERIAL  0    // 0 = metric °C/km, 1 = imperial °F/mi
 
 // --- Timing ------------------------------------------------------------------
@@ -232,7 +238,7 @@
 
 // --- Display Auto-Dim --------------------------------------------------------
 //   Active → user brightness (button press, notification, raise to wake)
-//   Dim    → 25% of that after displayDimTimeoutMs of no activity
+//   Dim    → 20% of that after displayDimTimeoutMs of no activity
 //   AOD    → DISPLAY_CONTRAST_AOD, stripped clock with pixel shift
 //   Off    → panel off (AOD disabled, battery saver, night, or lying still)
 // The first button press while in AOD only wakes — it does NOT navigate.
@@ -247,7 +253,7 @@
 // AOD modes (set from the app, see AodMode in protocol_parse.h)
 #define DEFAULT_AOD_MODE         1                          // AOD_SMART
 #define SMART_STILL_OFF_MS       (10UL * 60UL * 1000UL)     // Smart: off after 10 min still
-#define ALWAYS_STILL_OFF_MS      (60UL * 60UL * 1000UL)     // Always: burn-in guard
+#define ALWAYS_STILL_OFF_MS      (10UL * 60UL * 1000UL)     // Always: 10 min still
 
 // --- Always-On Display (AOD) -------------------------------------------------
 #define AOD_SHIFT_RANGE       4     // max px shift in any direction (±4px)

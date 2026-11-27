@@ -48,10 +48,13 @@ enum WatchCmd : uint8_t {
   CMD_RING_PHONE   = 5,
   CMD_STOP_RING    = 6,
   CMD_DECLINE_CALL = 7,    // decline the ringing call (the phone fires its Decline action)
+  CMD_PREV_TRACK   = 8,    // Mac media previous track
   CMD_BATTERY      = 100,  // [100, pct, charging]
   CMD_STEPS        = 101,  // [101, steps LE uint32]
   CMD_SYNC_REQUEST = 102,  // ask the phone for time + weather
   CMD_WATCHFACE    = 103,  // [103, style] — changed on the watch
+  CMD_AGENDA_WINDOW = 106, // day, cursor uint16, identity/start uint32, fetch flag
+  CMD_BRIGHTNESS = 105, // base, auto, pending, revision uint32
   CMD_POWER_STATS  = 104,  // reply to PWR| (bench testing), see bleSendPowerStats()
 };
 
@@ -165,12 +168,19 @@ inline bool minuteInWindow(int now, int start, int end) {
 }
 
 // ---- LiPo state of charge ------------------------------------------------------
-// Resting voltage → percent for a single-cell LiPo (typical discharge curve
-// under a light load), linearly interpolated. The curve is flat in the middle,
-// which is why a straight 3.3–4.2 V mapping reads badly.
+// In-device LiPo voltage -> percent for a single-cell LiPo, linearly
+// interpolated. This curve is intentionally tuned for the watch's "battery is
+// powering a live board through a divider into the ADC" reading, not a lab
+// resting-voltage measurement:
+//   - 0% is nearer the actual brown-out / shutdown region, so the watch does
+//     not sit at 0% for a long time while it still runs.
+//   - 100% is reachable on-board at the end of charge, even if the measured
+//     terminal voltage lands a little below an ideal unloaded 4.20 V.
+// The middle stays flatter than a straight 3.3-4.2 V mapping, which would
+// still read badly.
 inline int lipoPercentFromMv(int mv) {
-  static const int16_t MV[]  = {3270, 3610, 3690, 3710, 3730, 3750, 3770, 3790, 3800, 3820, 3840,
-                                3850, 3870, 3910, 3950, 3980, 4020, 4080, 4110, 4150, 4200};
+  static const int16_t MV[]  = {3100, 3450, 3550, 3630, 3680, 3720, 3750, 3770, 3790, 3810, 3830,
+                                3850, 3870, 3900, 3940, 3980, 4020, 4060, 4090, 4120, 4140};
   static const int8_t  PCT[] = {0,    5,    10,   15,   20,   25,   30,   35,   40,   45,   50,
                                 55,   60,   65,   70,   75,   80,   85,   90,   95,   100};
   const int n = (int)(sizeof(MV) / sizeof(MV[0]));
@@ -281,22 +291,33 @@ enum NavTurn : uint8_t {
 };
 
 inline bool textHas(const std::string &lower, const char *word) {
-  return lower.find(word) != std::string::npos;
+  return lower.find(std::string(" ") + word + " ") != std::string::npos;
 }
 
 inline NavTurn navTurnFromText(const std::string &text) {
-  std::string t(text);
-  for (char &c : t) c = (char)((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
+  // Pad words so street names such as Brighton cannot become directions.
+  std::string t(" ");
+  for (unsigned char c : text) {
+    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 128) t += (char)c;
+    else if (t.back() != ' ') t += ' ';
+  }
+  if (t.back() != ' ') t += ' ';
+  // Ignore street names following a maneuver, including "onto Right Bank".
+  for (const char *prefix : {" onto ", " toward ", " towards "}) {
+    const size_t pos = t.find(prefix);
+    if (pos != std::string::npos) t.resize(pos + 1);
+  }
   const bool right = textHas(t, "right");
   const bool left = textHas(t, "left");
-  if (textHas(t, "u-turn") || textHas(t, "u turn") || textHas(t, "uturn"))
+  if (textHas(t, "u turn") || textHas(t, "uturn"))
     return right ? TURN_UTURN_RIGHT : TURN_UTURN_LEFT;
   if (textHas(t, "roundabout") || textHas(t, "rotary") || textHas(t, "traffic circle"))
     return TURN_ROUNDABOUT;
   if (textHas(t, "arrive") || textHas(t, "destination")) return TURN_ARRIVE;
   if (!left && !right) return TURN_STRAIGHT;
   // "Turn left onto X Road towards Right Bank": the first side mentioned wins.
-  const bool isRight = right && (!left || t.find("right") < t.find("left"));
+  const bool isRight = right && (!left || t.find(" right ") < t.find(" left "));
   if (textHas(t, "sharp")) return isRight ? TURN_SHARP_RIGHT : TURN_SHARP_LEFT;
   if (textHas(t, "slight") || textHas(t, "keep") || textHas(t, "bear") || textHas(t, "fork") ||
       textHas(t, "merge") || textHas(t, "exit") || textHas(t, "ramp"))

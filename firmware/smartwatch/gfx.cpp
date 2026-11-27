@@ -146,17 +146,16 @@ static bool pushRows(int y0, int y1) {
 
   const uint8_t *p = frame + (size_t)y0 * GFX_ROW_BYTES;
   size_t left = (size_t)(y1 - y0 + 1) * GFX_ROW_BYTES;
-  bool ok = true;
   while (left) {
     size_t n = left > GFX_I2C_CHUNK ? GFX_I2C_CHUNK : left;
     Wire.beginTransmission(OLED_ADDR);
     Wire.write((uint8_t)0x40);  // control byte: data stream
     Wire.write(p, n);
-    if (Wire.endTransmission() != 0) ok = false;
+    if (Wire.endTransmission() != 0) return false;
     p += n;
     left -= n;
   }
-  return ok;
+  return true;
 }
 
 void gfxPanelInvert(bool on) {

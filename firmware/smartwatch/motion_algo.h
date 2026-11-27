@@ -31,6 +31,26 @@ struct MotionParams {
 
 int32_t motionIsqrt(int32_t v);
 
+// Physical inactivity, independent of notifications or display/button wakeups.
+class StillnessTracker {
+ public:
+  void feed(int32_t x, int32_t y, int32_t z, uint32_t now) {
+    if (!seeded_) { seeded_ = true; anchorX_ = x; anchorY_ = y; anchorZ_ = z; lastMotion_ = now; return; }
+    int64_t dx = x - anchorX_, dy = y - anchorY_, dz = z - anchorZ_;
+    if (dx * dx + dy * dy + dz * dz >= 80 * 80) {
+      if (++movingSamples_ >= 2) {
+        lastMotion_ = now; anchorX_ = x; anchorY_ = y; anchorZ_ = z; movingSamples_ = 0;
+      }
+    } else movingSamples_ = 0;
+  }
+  uint32_t idleMs(uint32_t now) const { return now - lastMotion_; }
+ private:
+  bool seeded_ = false;
+  uint8_t movingSamples_ = 0;
+  int32_t anchorX_ = 0, anchorY_ = 0, anchorZ_ = 1000;
+  uint32_t lastMotion_ = 0;
+};
+
 class StepDetector {
  public:
   explicit StepDetector(const MotionParams &p) : p_(p) {}

@@ -23,10 +23,17 @@ enum OtaStatus : uint8_t {
   OTA_ERR_WRITE = 5,   // flash write failed or not an ESP32-C3 image
   OTA_ERR_VERIFY = 6,  // the finished image failed ESP-IDF's check
   OTA_ERR_TIMEOUT = 7,
+  OTA_ERR_OWNER = 8,
+  OTA_ERR_BUSY = 9,
 };
 
 // From the BLE host task. Returns the length of `reply` to notify (0 = none).
-size_t otaHandleWrite(const uint8_t *data, size_t len, uint8_t reply[6]);
+void otaSetup();
+size_t otaHandleWrite(uint16_t peer, const uint8_t *data, size_t len, uint8_t reply[6]);
+void otaPeerDisconnected(uint16_t peer);
+// Called by loop after setup; confirm only after ten continuously healthy seconds.
+void otaConfirmBootHealth(bool healthy);
+bool otaBootHealthy();
 
 bool     otaActive();
 uint32_t otaReceived();

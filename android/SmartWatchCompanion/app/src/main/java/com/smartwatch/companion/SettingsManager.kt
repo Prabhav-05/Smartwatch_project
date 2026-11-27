@@ -25,7 +25,13 @@ class SettingsManager(private val context: Context) {
 
         val STEP_GOAL = intPreferencesKey("step_goal")
         val VIBRATION_STRENGTH = intPreferencesKey("vibration_strength")
+        val AUTO_BRIGHTNESS = booleanPreferencesKey("auto_brightness")
+        val CALENDAR_IDS = stringSetPreferencesKey("calendar_ids")
+        val CALENDARS_CHOSEN = booleanPreferencesKey("calendars_chosen")
         val BRIGHTNESS = intPreferencesKey("brightness")
+        // App-only presentation preferences. Excluded from watchSettingsFlow.
+        val APP_THEME = intPreferencesKey("app_theme")
+        val DYNAMIC_COLORS = booleanPreferencesKey("dynamic_colors")
         val DND_ENABLED = booleanPreferencesKey("dnd_enabled")
         val DND_START_HOUR = intPreferencesKey("dnd_start_hour")
         val DND_START_MIN = intPreferencesKey("dnd_start_min")
@@ -92,6 +98,15 @@ class SettingsManager(private val context: Context) {
     val allowedAppsFlow: Flow<Set<String>> = context.dataStore.data
         .map { it[ALLOWED_APPS] ?: defaultAllowedApps }
 
+    private val accentKey = intPreferencesKey("app_accent")
+    val appAccentFlow = context.dataStore.data.map { (it[accentKey] ?: 0).coerceIn(0, AppAccent.values().lastIndex) }
+    suspend fun setAppAccent(value: Int) = context.dataStore.edit { it[accentKey] = value.coerceIn(0, AppAccent.values().lastIndex); it[DYNAMIC_COLORS] = false }
+
+    val appThemeFlow = context.dataStore.data.map { (it[APP_THEME] ?: 0).coerceIn(0, 2) }
+    val dynamicColorsFlow = context.dataStore.data.map { it[DYNAMIC_COLORS] ?: false }
+    suspend fun setAppTheme(value: Int) = context.dataStore.edit { it[APP_THEME] = value.coerceIn(0, 2) }
+    suspend fun setDynamicColors(value: Boolean) = context.dataStore.edit { it[DYNAMIC_COLORS] = value }
+
     suspend fun setAllowedApps(apps: Set<String>) {
         context.dataStore.edit { it[ALLOWED_APPS] = apps }
     }
@@ -109,6 +124,11 @@ class SettingsManager(private val context: Context) {
 
     val stepGoalFlow: Flow<Int> = context.dataStore.data.map { it[STEP_GOAL] ?: 8000 }
     val vibrationStrengthFlow: Flow<Int> = context.dataStore.data.map { it[VIBRATION_STRENGTH] ?: 70 }
+    val autoBrightnessFlow: Flow<Boolean> = context.dataStore.data.map { it[AUTO_BRIGHTNESS] ?: true }
+    val calendarIdsFlow: Flow<Set<String>?> = context.dataStore.data.map { if (it[CALENDARS_CHOSEN] == true) it[CALENDAR_IDS].orEmpty() else null }
+    suspend fun setCalendarIds(ids: Set<String>) = context.dataStore.edit { it[CALENDAR_IDS] = ids; it[CALENDARS_CHOSEN] = true }
+    suspend fun setAutoBrightness(v: Boolean) = context.dataStore.edit { it[AUTO_BRIGHTNESS] = v }
+    suspend fun acceptWatchBrightness(base: Int, automatic: Boolean) = context.dataStore.edit { it[BRIGHTNESS] = base.coerceIn(0,100); it[AUTO_BRIGHTNESS] = automatic }
     val brightnessFlow: Flow<Int> = context.dataStore.data.map { it[BRIGHTNESS] ?: DEFAULT_BRIGHTNESS }
     val dndEnabledFlow: Flow<Boolean> = context.dataStore.data.map { it[DND_ENABLED] ?: false }
     val dndStartHourFlow: Flow<Int> = context.dataStore.data.map { it[DND_START_HOUR] ?: 22 }
@@ -207,7 +227,8 @@ class SettingsManager(private val context: Context) {
             dndEndM = p[DND_END_MIN] ?: 0,
             unitsImperial = p[UNITS_IMPERIAL] ?: false,
             watchface = p[WATCHFACE_STYLE] ?: 0,
-            aodMode = p[AOD_MODE] ?: WatchProtocol.Aod.SMART
+            aodMode = p[AOD_MODE] ?: WatchProtocol.Aod.SMART,
+            autoBrightness = p[AUTO_BRIGHTNESS] ?: true
         )
     }
 }

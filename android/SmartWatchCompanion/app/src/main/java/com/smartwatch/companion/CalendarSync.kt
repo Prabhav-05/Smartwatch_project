@@ -7,74 +7,69 @@ import android.content.pm.PackageManager
 import android.provider.CalendarContract
 import android.util.Log
 import androidx.core.content.ContextCompat
-import java.util.TimeZone
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 
-/**
- * The next few calendar events for the watch's Agenda page. Read from the
- * phone's calendar provider (every account the Calendar app shows), skipping
- * events you've declined. Times go out as local epoch seconds — what the
- * watch's clock counts in.
- */
 object CalendarSync {
-    private const val TAG = "CalendarSync"
-    private const val LOOKAHEAD_MS = 36 * 60 * 60_000L  // today and most of tomorrow
-    const val MAX_EVENTS = 3                             // AGENDA_MAX on the watch
+    data class CalendarInfo(val id: String, val name: String, val account: String)
+    fun hasPermission(context: Context): Boolean = ContextCompat.checkSelfPermission(context,
+        Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
 
-    data class Event(val startLocal: Long, val endLocal: Long, val allDay: Boolean, val title: String, val place: String)
-
-    fun hasPermission(context: Context): Boolean =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED
-
-    fun upcoming(context: Context): List<Event> {
+    fun calendars(context: Context): List<CalendarInfo> {
         if (!hasPermission(context)) return emptyList()
-        val now = System.currentTimeMillis()
-        val uri = CalendarContract.Instances.CONTENT_URI.buildUpon().also {
-            ContentUris.appendId(it, now - LOOKAHEAD_MS)  // still running all-day / long events
-            ContentUris.appendId(it, now + LOOKAHEAD_MS)
-        }.build()
-        val projection = arrayOf(
-            CalendarContract.Instances.BEGIN,
-            CalendarContract.Instances.END,
-            CalendarContract.Instances.ALL_DAY,
-            CalendarContract.Instances.TITLE,
-            CalendarContract.Instances.EVENT_LOCATION,
-            CalendarContract.Instances.SELF_ATTENDEE_STATUS
-        )
-        val tz = TimeZone.getDefault()
-        val out = mutableListOf<Event>()
-        try {
-            context.contentResolver.query(
-                uri, projection, null, null, "${CalendarContract.Instances.BEGIN} ASC"
-            )?.use { c ->
-                while (c.moveToNext() && out.size < MAX_EVENTS) {
-                    val begin = c.getLong(0)
-                    val end = c.getLong(1)
-                    val allDay = c.getInt(2) != 0
-                    if (c.getInt(5) == CalendarContract.Attendees.ATTENDEE_STATUS_DECLINED) continue
-                    // All-day events are stored as UTC midnights: as local epoch
-                    // they're the same numbers. Timed events get the zone offset.
-                    val startLocal = if (allDay) begin / 1000 else (begin + tz.getOffset(begin)) / 1000
-                    val endLocal = if (allDay) end / 1000 else (end + tz.getOffset(end)) / 1000
-                    val nowLocal = (now + tz.getOffset(now)) / 1000
-                    if (endLocal <= nowLocal) continue
-                    out += Event(
-                        startLocal, endLocal, allDay,
-                        WatchProtocol.clean(c.getString(3).orEmpty()),
-                        WatchProtocol.clean(c.getString(4).orEmpty())
-                    )
-                }
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "Calendar query failed", e)
-        }
-        return out
+        val columns = arrayOf(CalendarContract.Calendars._ID, CalendarContract.Calendars.CALENDAR_DISPLAY_NAME, CalendarContract.Calendars.ACCOUNT_NAME)
+        return context.contentResolver.query(CalendarContract.Calendars.CONTENT_URI, columns,
+            "${CalendarContract.Calendars.VISIBLE}=1", null, "${CalendarContract.Calendars.CALENDAR_DISPLAY_NAME} ASC")?.use { c ->
+            buildList { while (c.moveToNext()) add(CalendarInfo(c.getLong(0).toString(), c.getString(1).orEmpty(), c.getString(2).orEmpty())) }
+        }.orEmpty()
     }
 
-    /** AGENDA|n followed by one EVT| per event. */
-    fun messages(context: Context): List<String> {
-        val events = upcoming(context)
+    internal fun loadDay(context: Context, day: Int, selected: Set<String>?): AgendaModel.Day {
+        val zone = ZoneId.systemDefault()
+        val date = LocalDate.now(zone).plusDays(day.toLong())
+        if (!hasPermission(context)) return AgendaModel.Day(date, zone, emptyList(), 1)
+        if (selected != null && selected.isEmpty()) return AgendaModel.Day(date, zone, emptyList())
+        val begin = date.atStartOfDay(zone).toInstant().toEpochMilli()
+        val end = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        val uri = CalendarContract.Instances.CONTENT_URI.buildUpon().also {
+            ContentUris.appendId(it, begin - 36 * 3600000L)
+            ContentUris.appendId(it, end + 36 * 3600000L)
+        }.build()
+        val projection = arrayOf(CalendarContract.Instances.EVENT_ID, CalendarContract.Instances.CALENDAR_ID,
+            CalendarContract.Instances.BEGIN, CalendarContract.Instances.END, CalendarContract.Instances.ALL_DAY,
+            CalendarContract.Instances.TITLE, CalendarContract.Instances.EVENT_LOCATION,
+            CalendarContract.Instances.SELF_ATTENDEE_STATUS, CalendarContract.Instances.STATUS,
+            CalendarContract.Events.DELETED, CalendarContract.Instances.UID_2445)
+        return try {
+            val ids = selected?.mapNotNull { it.toLongOrNull() }?.filter { it >= 0 }
+            if (ids != null && ids.isEmpty()) return AgendaModel.Day(date, zone, emptyList())
+            val selection = "${CalendarContract.Instances.VISIBLE}=1" +
+                if (ids != null) " AND ${CalendarContract.Instances.CALENDAR_ID} IN (${ids.joinToString(",")})" else ""
+            val cursor = context.contentResolver.query(uri, projection, selection, null, "${CalendarContract.Instances.BEGIN} ASC")
+                ?: return AgendaModel.Day(date, zone, emptyList(), 2)
+            val raw = cursor.use { c -> buildList {
+                while (c.moveToNext()) add(AgendaModel.Raw(c.getLong(1), c.getLong(0), c.getLong(2), c.getLong(3),
+                    c.getInt(4) != 0, WatchProtocol.clean(c.getString(5).orEmpty()), WatchProtocol.clean(c.getString(6).orEmpty()),
+                    c.getString(10), c.getInt(7) == CalendarContract.Attendees.ATTENDEE_STATUS_DECLINED,
+                    c.getInt(8) == CalendarContract.Events.STATUS_CANCELED || c.getInt(9) != 0))
+            } }
+            val result = AgendaModel.day(raw, date, zone)
+            if (result.events.size > 65535) result.copy(events = emptyList(), status = 2) else result
+        } catch (e: SecurityException) {
+            AgendaModel.Day(date, zone, emptyList(), 1)
+        } catch (e: Exception) {
+            Log.w("CalendarSync", "Calendar query failed", e)
+            AgendaModel.Day(date, zone, emptyList(), 2)
+        }
+    }
+
+    // Compatibility for protocol 2 firmware without atomic agenda capability.
+    fun messages(context: Context, selected: Set<String>? = null): List<String> {
+        val now = Instant.now().epochSecond
+        val events = loadDay(context, 0, selected).events.filter { it.end > now }.take(3)
         return listOf(WatchProtocol.agenda(events.size)) + events.mapIndexed { i, e ->
-            WatchProtocol.event(i, e.startLocal, e.endLocal, e.allDay, e.title, e.place)
+            WatchProtocol.event(i, e.start + e.startOffset, e.end + e.endOffset, e.allDay, e.title, e.place)
         }
     }
 }

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	    Entitlements for the SmartWatch Mac Companion app.
+	    These must be set in Xcode's Signing & Capabilities tab (or this file
+	    used as the entitlements file in Build Settings).
+	-->
+
+	<!-- Allows CoreBluetooth usage without a provisioning profile restriction. -->
+	<key>com.apple.security.bluetooth-client</key>
+	<true/>
+
+	<!--
+	    Hardened Runtime: disable library validation so we can dlopen
+	    MRMediaRemote (a private framework not in the app's own bundle).
+	    Alternative: add the framework path to the runpath search paths and
+	    link it as a weak optional — but dlopen is simpler for private APIs.
+	-->
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+
+	<!--
+	    App Sandbox must be OFF for dlopen of private frameworks to work.
+	    Remove this key (or set to false) if you add the app to the App Store —
+	    but then you also need an App Store-approved Now Playing API.
+	-->
+	<key>com.apple.security.app-sandbox</key>
+	<false/>
+</dict>
+</plist>

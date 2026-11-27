@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="app_launch_background">#F6F7F0</color>
+    <color name="app_launch_primary">#216142</color>
+    <color name="app_launch_on_primary">#FFFFFF</color>
+    <bool name="app_light_bars">true</bool>
+</resources>

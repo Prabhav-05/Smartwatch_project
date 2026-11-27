@@ -21,6 +21,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.selection.selectable
+import java.util.Locale
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -30,6 +33,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -37,6 +43,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,7 +68,11 @@ class MainActivity : ComponentActivity() {
         checkPermissionsAndStart()
 
         setContent {
-            SmartWatchTheme(darkTheme = true) {
+            val accent by viewModel.appAccent.collectAsState()
+            val appTheme by viewModel.appTheme.collectAsState()
+            val dynamicColors by viewModel.dynamicColors.collectAsState()
+            val dark = when (appTheme) { 1 -> false; 2 -> true; else -> isSystemInDarkTheme() }
+            SmartWatchTheme(darkTheme = dark, useDynamicColor = dynamicColors, accent = AppAccent.values()[accent]) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
@@ -79,24 +90,8 @@ class MainActivity : ComponentActivity() {
                                 .setData(Uri.fromParts("package", packageName, null))
                             startActivity(intent)
                         },
-                        onForceRescan = {
-                            BleForegroundService.bleManager?.forceRescan()
-                                ?: run {
-                                    val svcIntent = Intent(this, BleForegroundService::class.java)
-                                        .setAction("ACTION_FORCE_RESCAN")
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svcIntent)
-                                    else startService(svcIntent)
-                                }
-                        },
-                        onConnectBonded = {
-                            BleForegroundService.bleManager?.connectToBonded()
-                                ?: run {
-                                    val svcIntent = Intent(this, BleForegroundService::class.java)
-                                        .setAction("ACTION_CONNECT_BONDED")
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(svcIntent)
-                                    else startService(svcIntent)
-                                }
-                        }
+                        onForceRescan = { requestConnection(BleForegroundService.ACTION_FORCE_RESCAN) },
+                        onConnectBonded = { requestConnection(BleForegroundService.ACTION_CONNECT_BONDED) }
                     )
                 }
             }
@@ -106,6 +101,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         AppVisibility.onActivityStarted()
+        lifecycleScope.launch { HealthStepSync.sync(applicationContext) }
     }
 
     override fun onStop() {
@@ -115,6 +111,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        NotificationService.instance?.pushCallState()
         // Keep weather local: refresh the saved coordinates when the app opens
         // (only saved if you've moved > 2 km; no background location needed).
         if (viewModel.autoLocation.value && viewModel.hasLocationPermission()) {
@@ -149,18 +146,29 @@ class MainActivity : ComponentActivity() {
         BleForegroundService.lastNotifCallback = null
     }
 
+    private fun missingConnectionPermissions(): List<String> {
+        val required = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
+            listOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        else listOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        return required.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+    }
+
+    private fun requestConnection(action: String) {
+        val missing = missingConnectionPermissions()
+        if (missing.isEmpty()) onPermissionsGranted(action)
+        else ActivityCompat.requestPermissions(this, missing.toTypedArray(),
+            if (action == BleForegroundService.ACTION_FORCE_RESCAN) 102 else 103)
+    }
+
     private fun checkPermissionsAndStart() {
-        val needed = mutableListOf<String>()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.BLUETOOTH_SCAN)
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.BLUETOOTH_CONNECT)
-        } else {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
+        val needed = missingConnectionPermissions().toMutableList()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) needed.add(Manifest.permission.POST_NOTIFICATIONS)
         }
         // Optional: lets the phone fetch weather for where you are.
+        for (permission in listOf(Manifest.permission.READ_CONTACTS, Manifest.permission.READ_PHONE_STATE)) {
+            if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) needed.add(permission)
+        }
         if (!viewModel.hasLocationPermission()) {
             needed.add(Manifest.permission.ACCESS_COARSE_LOCATION)
             needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -174,17 +182,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode != 101) return
-        // Only Bluetooth is required to run; location and notifications are extras.
-        val required = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S)
-            setOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
-        else
-            setOf(Manifest.permission.ACCESS_FINE_LOCATION)
-        val denied = permissions.indices
-            .filter { grantResults.getOrNull(it) != PackageManager.PERMISSION_GRANTED }
-            .map { permissions[it] }
-        if (denied.any { it in required }) {
-            Toast.makeText(this, "Bluetooth permission is required to talk to the watch", Toast.LENGTH_LONG).show()
+        if (requestCode !in 101..103) return
+        NotificationService.instance?.pushCallState()
+        if (missingConnectionPermissions().isNotEmpty()) {
+            Toast.makeText(this, "Allow Bluetooth access in app permissions to connect the watch", Toast.LENGTH_LONG).show()
+        } else if (requestCode == 102 || requestCode == 103) {
+            onPermissionsGranted(if (requestCode == 102) BleForegroundService.ACTION_FORCE_RESCAN else BleForegroundService.ACTION_CONNECT_BONDED)
         } else {
             onPermissionsGranted()
             if (viewModel.hasLocationPermission()) {
@@ -193,8 +196,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun onPermissionsGranted() {
-        val serviceIntent = Intent(this, BleForegroundService::class.java)
+    private fun onPermissionsGranted(action: String? = null) {
+        val serviceIntent = Intent(this, BleForegroundService::class.java).setAction(action)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(serviceIntent)
@@ -211,7 +214,6 @@ class MainActivity : ComponentActivity() {
 // Dashboard Screen
 // =============================================================================
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DashboardScreen(
     viewModel: MainViewModel,
@@ -220,95 +222,8 @@ fun DashboardScreen(
     onOpenAppInfo: () -> Unit,
     onForceRescan: () -> Unit,
     onConnectBonded: () -> Unit
-) {
-    val context = LocalContext.current
-    var isNotificationAccessGranted by remember { mutableStateOf(NotificationService.isEnabled(context)) }
-
-    LaunchedEffect(Unit) {
-        while (true) {
-            isNotificationAccessGranted = NotificationService.isEnabled(context)
-            delay(5000L) // Reduced from 2.5s to 5s for performance
-        }
-    }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        text = "Prabhav's Smartwatch",
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 20.sp,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                },
-                actions = {
-                    IconButton(onClick = onOpenAppInfo) {
-                        Icon(
-                            Icons.Default.MoreVert,
-                            contentDescription = "App Info",
-                            tint = TextSecondary
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = Color.Transparent,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground
-                )
-            )
-        }
-    ) { padding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            contentPadding = PaddingValues(vertical = 8.dp)
-        ) {
-            // Notification access warning
-            item {
-                AnimatedVisibility(visible = !isNotificationAccessGranted) {
-                    NotificationWarningCard(onEnableNotificationAccess)
-                }
-            }
-
-            // Connection status
-            item { ConnectionCard(viewModel, onForceRescan, onConnectBonded, onOpenBluetoothSettings) }
-
-            // Quick stats tiles
-            item { QuickStatsTiles(viewModel) }
-
-            // Steps this week and the watch's battery over two days
-            item { HistoryCard(viewModel) }
-
-            // Troubleshooting steps — shown near top so they're easy to find
-            item { TroubleshootCard(onOpenBluetoothSettings, onEnableNotificationAccess, onOpenAppInfo) }
-
-            // Weather the phone is feeding the watch
-            item { WeatherCard(viewModel) }
-
-            // Last notification
-            item { LastNotificationCard(viewModel) }
-
-            // Remote camera setup
-            item { CameraCard() }
-
-            // Agenda permission and what the watch does with the phone
-            item { WatchFeaturesCard() }
-
-            // Settings sections (expandable)
-            item { WatchControlsCard(viewModel) }
-            item { DisplaySettingsCard(viewModel) }
-            item { HealthSettingsCard(viewModel) }
-            item { DndSettingsCard(viewModel) }
-            item { FirmwareCard(viewModel) }
-            item { TestActionsCard(viewModel) }
-            item { AppsFilterCard(viewModel) }
-            item { Spacer(modifier = Modifier.height(20.dp)) }
-        }
-    }
-}
+) = CompanionApp(viewModel, onEnableNotificationAccess, onOpenBluetoothSettings,
+    onOpenAppInfo, onForceRescan, onConnectBonded)
 
 // =============================================================================
 // Shared Components
@@ -318,7 +233,7 @@ fun DashboardScreen(
 fun SectionTitle(text: String, icon: ImageVector? = null, modifier: Modifier = Modifier) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = modifier.padding(bottom = 8.dp)
+        modifier = modifier.padding(bottom = 12.dp).semantics { heading() }
     ) {
         if (icon != null) {
             Icon(
@@ -332,7 +247,7 @@ fun SectionTitle(text: String, icon: ImageVector? = null, modifier: Modifier = M
         Text(
             text = text,
             fontWeight = FontWeight.SemiBold,
-            fontSize = 15.sp,
+            fontSize = 17.sp,
             color = TextPrimary,
             letterSpacing = 0.3.sp
         )
@@ -343,16 +258,16 @@ fun SectionTitle(text: String, icon: ImageVector? = null, modifier: Modifier = M
 fun CleanCard(content: @Composable ColumnScope.() -> Unit) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(28.dp),
         color = BgCard,
-        border = BorderStroke(1.dp, CardBorder),
+        contentColor = TextPrimary,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp
     ) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .padding(16.dp),
+                .padding(20.dp),
             content = content
         )
     }
@@ -369,7 +284,7 @@ fun NotificationWarningCard(onClick: () -> Unit) {
             .fillMaxWidth()
             .clickable { onClick() },
         shape = RoundedCornerShape(16.dp),
-        color = Color(0xFF1A1111),
+        color = MaterialTheme.colorScheme.errorContainer,
         border = BorderStroke(1.dp, StatusError.copy(alpha = 0.3f))
     ) {
         Row(
@@ -419,141 +334,35 @@ fun NotificationWarningCard(onClick: () -> Unit) {
 // =============================================================================
 
 @Composable
-fun ConnectionCard(
-    viewModel: MainViewModel,
-    onRescan: () -> Unit,
-    onConnectBonded: () -> Unit,
-    onOpenBt: () -> Unit
-) {
-    val connectionState by viewModel.connectionState.collectAsState()
-    val connectionDetail by viewModel.connectionDetail.collectAsState()
+fun ConnectionCard(viewModel: MainViewModel, onRescan: () -> Unit, onConnectBonded: () -> Unit, onOpenBt: () -> Unit) {
+    val state by viewModel.connectionState.collectAsState()
+    val detail by viewModel.connectionDetail.collectAsState()
     val rssi by viewModel.rssi.collectAsState()
-
-    val isConnected = connectionState.startsWith("Connected")
-    val isScanning = connectionState.contains("Scanning", ignoreCase = true)
-
-    val statusColor = when {
-        isConnected -> StatusConnected
-        isScanning -> StatusScanning
-        else -> StatusDisconnected
-    }
-    val statusText = when {
-        isConnected -> "Connected"
-        isScanning -> "Scanning…"
-        else -> "Disconnected"
-    }
-
+    val connected = state.startsWith("Connected")
+    val scanning = state.contains("Scanning", ignoreCase = true)
+    val accent = if (connected) AccentGreen else if (scanning) StatusScanning else TextSecondary
     CleanCard {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            // Status indicator
-            Box(
-                modifier = Modifier
-                    .size(48.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(statusColor.copy(alpha = 0.1f)),
-                contentAlignment = Alignment.Center
-            ) {
-                if (isScanning) {
-                    var pulse by remember { mutableStateOf(false) }
-                    LaunchedEffect(Unit) {
-                        while (true) { pulse = !pulse; delay(600L) }
-                    }
-                    Icon(
-                        Icons.Default.BluetoothSearching,
-                        contentDescription = null,
-                        modifier = Modifier
-                            .size(24.dp)
-                            .alpha(if (pulse) 1f else 0.4f),
-                        tint = StatusScanning
-                    )
-                } else {
-                    Icon(
-                        if (isConnected) Icons.Default.Bluetooth else Icons.Default.BluetoothDisabled,
-                        contentDescription = null,
-                        modifier = Modifier.size(24.dp),
-                        tint = statusColor
-                    )
-                }
-            }
-
-            Spacer(Modifier.width(14.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(statusColor)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = statusText,
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 16.sp,
-                        color = TextPrimary
-                    )
-                }
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = connectionDetail.ifEmpty {
-                        when {
-                            isConnected -> "Prabhav's Smartwatch"
-                            isScanning -> "Looking for Prabhav's Smartwatch…"
-                            else -> "Tap Retry to reconnect"
-                        }
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-
+        Icon(if (connected) Icons.Default.BluetoothConnected else Icons.Default.BluetoothSearching,
+            null, tint = accent, modifier = Modifier.size(32.dp))
+        Spacer(Modifier.height(16.dp))
+        Text(if (connected) "Connected" else if (scanning) "Looking for your watch" else "Not connected",
+            style = MaterialTheme.typography.headlineSmall, color = TextPrimary)
+        Text(detail.ifEmpty { if (connected) "Prabhav's Smartwatch" else "Keep your watch nearby, then retry." },
+            style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
         Spacer(Modifier.height(12.dp))
-
-        // Action buttons row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Button(
-                onClick = onRescan,
-                modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = AccentGreen,
-                    contentColor = Color.White
-                ),
-                shape = RoundedCornerShape(12.dp),
-                contentPadding = PaddingValues(vertical = 10.dp)
-            ) {
-                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("Retry", fontWeight = FontWeight.Medium, fontSize = 13.sp)
-            }
-            OutlinedButton(
-                onClick = onConnectBonded,
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, CardBorder),
-                contentPadding = PaddingValues(vertical = 10.dp)
-            ) {
-                Icon(Icons.Default.Devices, contentDescription = null, modifier = Modifier.size(16.dp), tint = TextSecondary)
-                Spacer(Modifier.width(6.dp))
-                Text("Paired", fontWeight = FontWeight.Medium, fontSize = 13.sp, color = TextSecondary)
-            }
-            OutlinedButton(
-                onClick = onOpenBt,
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, CardBorder),
-                contentPadding = PaddingValues(vertical = 10.dp)
-            ) {
-                Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(16.dp), tint = TextSecondary)
-                Spacer(Modifier.width(6.dp))
-                Text("BT", fontWeight = FontWeight.Medium, fontSize = 13.sp, color = TextSecondary)
-            }
+        Text(if (connected && rssi != 0) "Signal $rssi dBm" else "Signal is available when connected",
+            style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
+        Spacer(Modifier.height(24.dp))
+        Button(onClick = onRescan, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+            Icon(Icons.Default.Refresh, null); Spacer(Modifier.width(10.dp)); Text("Retry")
+        }
+        Spacer(Modifier.height(8.dp))
+        FilledTonalButton(onClick = onConnectBonded, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+            Icon(Icons.Default.Devices, null); Spacer(Modifier.width(10.dp)); Text("Connect paired watch")
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedButton(onClick = onOpenBt, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+            Icon(Icons.Default.Settings, null); Spacer(Modifier.width(10.dp)); Text("Bluetooth settings")
         }
     }
 }
@@ -624,53 +433,47 @@ fun WeatherCard(viewModel: MainViewModel) {
     val imperial by viewModel.unitsImperial.collectAsState()
     var now by remember { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) { while (true) { delay(30_000L); now = System.currentTimeMillis() } }
-
     fun temp(c: Int) = if (imperial) "${(c * 9 + 2) / 5 + 32}°F" else "$c°C"
-
+    val largeText = LocalDensity.current.fontScale > 1.3f
     CleanCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            SectionTitle("Weather on Watch", Icons.Default.WbSunny, modifier = Modifier.weight(1f))
-            if (refreshing) {
-                CircularProgressIndicator(color = AccentGreen, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
-            } else {
-                IconButton(onClick = { viewModel.refreshWeather() }, modifier = Modifier.size(28.dp)) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Refresh weather", tint = AccentGreen, modifier = Modifier.size(18.dp))
-                }
+            SectionTitle("Weather on watch", Icons.Default.CloudQueue, modifier = Modifier.weight(1f))
+            IconButton(onClick = { viewModel.refreshWeather() }, enabled = !refreshing) {
+                if (refreshing) CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                else Icon(Icons.Default.Refresh, "Refresh weather", tint = AccentGreen)
             }
         }
         val w = weather
         if (w == null) {
-            Text(
-                "No weather yet — tap refresh. The phone fetches it and sends it to the watch.",
-                style = MaterialTheme.typography.bodySmall,
-                color = TextSecondary
-            )
+            Text("Refresh for current conditions. They'll sync to your watch when connected.",
+                style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
         } else {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(temp(w.tempC), fontWeight = FontWeight.SemiBold, fontSize = 28.sp, color = TextPrimary)
-                Spacer(Modifier.width(14.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(w.condition, fontWeight = FontWeight.Medium, fontSize = 14.sp, color = TextPrimary)
-                    Text(
-                        "H ${temp(w.hiC)}  ·  L ${temp(w.loC)}" + if (w.humidity in 0..100) "  ·  ${w.humidity}% humidity" else "",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
-                    )
+            val conditions: @Composable () -> Unit = {
+                Column {
+                    Text(w.condition, style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                    Text("H ${temp(w.hiC)} · L ${temp(w.loC)}",
+                        style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
                 }
             }
-            Spacer(Modifier.height(6.dp))
-            val mins = ((now - w.fetchedAtMs) / 60_000L).coerceAtLeast(0)
-            val ago = when {
-                w.fetchedAtMs == 0L -> "location changed — refreshing on next connect"
-                mins < 1 -> "updated just now"
-                mins < 60 -> "updated $mins min ago"
-                else -> "updated ${mins / 60} h ago"
+            if (largeText) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(temp(w.tempC), style = MaterialTheme.typography.displayMedium, color = TextPrimary)
+                conditions()
+            } else Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(temp(w.tempC), style = MaterialTheme.typography.displayMedium, color = TextPrimary)
+                Spacer(Modifier.width(20.dp)); Box(Modifier.weight(1f)) { conditions() }
             }
-            Text(
-                listOf(w.place, ago).filter { it.isNotEmpty() }.joinToString("  ·  "),
-                style = MaterialTheme.typography.bodySmall,
-                color = TextTertiary
-            )
+            if (w.humidity in 0..100) Text("${w.humidity}% humidity", style = MaterialTheme.typography.bodyMedium,
+                color = TextSecondary, modifier = Modifier.padding(top = 12.dp))
+            val minutes = ((now - w.fetchedAtMs) / 60_000L).coerceAtLeast(0)
+            val age = when {
+                w.fetchedAtMs == 0L -> "Location changed · refresh pending"
+                minutes < 1 -> "Updated just now"
+                minutes < 60 -> "Updated $minutes min ago"
+                else -> "Updated ${minutes / 60} h ago"
+            }
+            HorizontalDivider(color = DividerColor, modifier = Modifier.padding(vertical = 16.dp))
+            Text(listOf(w.place, age).filter { it.isNotEmpty() }.joinToString(" · "),
+                style = MaterialTheme.typography.bodySmall, color = TextSecondary)
         }
     }
 }
@@ -738,7 +541,8 @@ fun CameraCard() {
 
 @Composable
 fun PermissionRow(title: String, granted: Boolean, actionLabel: String, onAction: () -> Unit, subtitle: String? = null) {
-    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
+        .semantics(mergeDescendants = true) { stateDescription = if (granted) "Allowed" else "Permission needed" }) {
         Icon(
             if (granted) Icons.Default.CheckCircle else Icons.Default.ErrorOutline,
             contentDescription = null,
@@ -747,13 +551,15 @@ fun PermissionRow(title: String, granted: Boolean, actionLabel: String, onAction
         )
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, fontWeight = FontWeight.Medium, fontSize = 13.sp, color = TextPrimary)
+            Text(title, fontWeight = FontWeight.Medium, fontSize = 14.sp, color = TextPrimary)
             if (subtitle != null) {
-                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = TextTertiary, fontSize = 11.sp)
+                Text(subtitle, style = MaterialTheme.typography.bodySmall, color = TextTertiary, fontSize = 12.sp)
             }
         }
         if (!granted) {
-            TextButton(onClick = onAction) { Text(actionLabel, color = AccentGreen, fontSize = 12.sp) }
+            TextButton(onClick = onAction, modifier = Modifier.semantics { contentDescription = "$actionLabel $title" }) {
+                Text(actionLabel, color = AccentGreen)
+            }
         }
     }
 }
@@ -793,7 +599,7 @@ fun StatTile(
             )
             Text(
                 text = label,
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 color = TextTertiary
             )
         }
@@ -858,16 +664,14 @@ fun LastNotificationCard(viewModel: MainViewModel) {
 fun WatchControlsCard(viewModel: MainViewModel) {
     val lat by viewModel.weatherLat.collectAsState()
     val lon by viewModel.weatherLon.collectAsState()
-    val timeoutSec = (viewModel.screenTimeout.collectAsState().value / 1000).coerceIn(2, 60)
     val autoLocation by viewModel.autoLocation.collectAsState()
-    var expanded by remember { mutableStateOf(false) }
     val context = LocalContext.current
     var locationLoading by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     // Text the user is typing; only valid numbers are saved.
-    var latText by remember { mutableStateOf("") }
-    var lonText by remember { mutableStateOf("") }
+    var latText by rememberSaveable { mutableStateOf("") }
+    var lonText by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(lat) { if (latText.toFloatOrNull() != lat) latText = lat.toString() }
     LaunchedEffect(lon) { if (lonText.toFloatOrNull() != lon) lonText = lon.toString() }
 
@@ -894,164 +698,45 @@ fun WatchControlsCard(viewModel: MainViewModel) {
     }
 
     CleanCard {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { expanded = !expanded },
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            SectionTitle("Watch Settings", Icons.Default.Tune, modifier = Modifier.weight(1f))
-            Icon(
-                if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                contentDescription = null,
-                tint = TextTertiary,
-                modifier = Modifier.size(20.dp)
-            )
-        }
-
-        AnimatedVisibility(visible = expanded) {
-            Column {
-                Spacer(Modifier.height(8.dp))
-
-                // Location row — fields + Use My Location button
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.Bottom
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        CompactTextField(
-                            label = "Latitude",
-                            value = latText,
-                            onValueChange = { s ->
-                                latText = s
-                                s.toFloatOrNull()?.takeIf { it in -90f..90f }?.let { viewModel.setWeatherCoords(it, lon) }
-                            },
-                            icon = Icons.Default.Place
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        CompactTextField(
-                            label = "Longitude",
-                            value = lonText,
-                            onValueChange = { s ->
-                                lonText = s
-                                s.toFloatOrNull()?.takeIf { it in -180f..180f }?.let { viewModel.setWeatherCoords(lat, it) }
-                            },
-                            icon = Icons.Default.Place
-                        )
-                    }
-                    // Use My Location button
-                    OutlinedButton(
-                        onClick = {
-                            if (viewModel.hasLocationPermission()) {
-                                fetchLocation()
-                            } else {
-                                locationPermissionLauncher.launch(
-                                    arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
-                                )
-                            }
-                        },
-                        modifier = Modifier
-                            .width(64.dp)
-                            .height(56.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, if (locationLoading) AccentGreen.copy(alpha = 0.4f) else CardBorder),
-                        contentPadding = PaddingValues(0.dp)
-                    ) {
-                        if (locationLoading) {
-                            CircularProgressIndicator(
-                                color = AccentGreen,
-                                strokeWidth = 2.dp,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        } else {
-                            Icon(
-                                Icons.Default.MyLocation,
-                                contentDescription = "Use my location",
-                                tint = AccentGreen,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                    }
-                }
-
-                Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Follow my location", fontWeight = FontWeight.Medium, fontSize = 13.sp, color = TextPrimary)
-                        Text(
-                            "Update weather location when you open the app",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-                    }
-                    Switch(
-                        checked = autoLocation,
-                        onCheckedChange = { viewModel.setAutoLocation(it) },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
-                            checkedTrackColor = AccentGreen,
-                            uncheckedThumbColor = TextSecondary,
-                            uncheckedTrackColor = Bg3,
-                            uncheckedBorderColor = CardBorder
-                        )
-                    )
-                }
-
-                Spacer(Modifier.height(12.dp))
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        "Screen Timeout",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = TextSecondary,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        "${timeoutSec}s",
-                        fontWeight = FontWeight.SemiBold,
-                        fontSize = 14.sp,
-                        color = AccentGreen
-                    )
-                }
-                Slider(
-                    value = timeoutSec.toFloat(),
-                    onValueChange = { viewModel.setScreenTimeoutSec(it.toInt()) },
-                    valueRange = 2f..60f,
-                    steps = 57,
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = SliderDefaults.colors(
-                        thumbColor = AccentGreen,
-                        activeTrackColor = AccentGreen,
-                        inactiveTrackColor = Bg3
-                    )
-                )
-                Spacer(Modifier.height(8.dp))
-                Button(
-                    onClick = { viewModel.syncAllConfig() },
-                    modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AccentGreen,
-                        contentColor = Color.White
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(vertical = 12.dp)
-                ) {
-                    Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Re-sync Everything Now", fontWeight = FontWeight.Medium)
-                }
-                Text(
-                    "Settings sync to the watch automatically when you change them.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextTertiary,
-                    modifier = Modifier.padding(top = 6.dp)
-                )
+        SectionTitle("Weather location", Icons.Default.Place)
+        Text("Use your current location, or enter coordinates for another place.",
+            style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
+        Spacer(Modifier.height(20.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Follow my location", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                Text("Refresh the location when you open the app.",
+                    style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
             }
+            Switch(checked = autoLocation, onCheckedChange = viewModel::setAutoLocation,
+                modifier = Modifier.semantics { contentDescription = "Follow my location" })
         }
+        Spacer(Modifier.height(16.dp))
+        FilledTonalButton(onClick = {
+            if (viewModel.hasLocationPermission()) fetchLocation()
+            else locationPermissionLauncher.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION))
+        }, enabled = !locationLoading, modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp)) {
+            if (locationLoading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            else Icon(Icons.Default.MyLocation, null)
+            Spacer(Modifier.width(10.dp)); Text(if (locationLoading) "Getting location…" else "Use current location")
+        }
+        HorizontalDivider(color = DividerColor, modifier = Modifier.padding(vertical = 24.dp))
+        Text("Saved coordinates", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+        Spacer(Modifier.height(12.dp))
+        CompactTextField("Latitude", latText, { value ->
+            latText = value
+            value.toFloatOrNull()?.takeIf { it in -90f..90f }?.let { viewModel.setWeatherCoords(it, lon) }
+        }, Icons.Default.Place,
+            if (latText.isNotBlank() && latText.toFloatOrNull()?.let { it in -90f..90f } != true) "Use a number from −90 to 90." else null)
+        Spacer(Modifier.height(12.dp))
+        CompactTextField("Longitude", lonText, { value ->
+            lonText = value
+            value.toFloatOrNull()?.takeIf { it in -180f..180f }?.let { viewModel.setWeatherCoords(lat, it) }
+        }, Icons.Default.Place,
+            if (lonText.isNotBlank() && lonText.toFloatOrNull()?.let { it in -180f..180f } != true) "Use a number from −180 to 180." else null)
+        Spacer(Modifier.height(16.dp))
+        Text("Valid changes save and sync automatically.", style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+        TextButton(onClick = viewModel::syncAllConfig) { Text("Re-sync everything now") }
     }
 }
 
@@ -1060,7 +745,8 @@ fun CompactTextField(
     label: String,
     value: String,
     onValueChange: (String) -> Unit,
-    icon: ImageVector? = null
+    icon: ImageVector? = null,
+    error: String? = null
 ) {
     OutlinedTextField(
         value = value,
@@ -1071,6 +757,8 @@ fun CompactTextField(
             { Icon(icon, contentDescription = null, tint = TextTertiary, modifier = Modifier.size(18.dp)) }
         } else null,
         singleLine = true,
+        isError = error != null,
+        supportingText = if (error != null) { { Text(error) } } else null,
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = AccentGreen,
             unfocusedBorderColor = CardBorder,
@@ -1088,18 +776,20 @@ fun CompactTextField(
 // =============================================================================
 
 @Composable
-fun DisplaySettingsCard(viewModel: MainViewModel) {
+fun DisplaySettingsCard(viewModel: MainViewModel, initiallyExpanded: Boolean = false) {
+    val connection by viewModel.connectionState.collectAsState()
+    val autoBrightness by viewModel.autoBrightness.collectAsState()
     val brightness by viewModel.brightness.collectAsState()
     val vibration by viewModel.vibrationStrength.collectAsState()
     val watchface by viewModel.watchfaceStyle.collectAsState()
     val aodMode by viewModel.aodMode.collectAsState()
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
 
     CleanCard {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { expanded = !expanded },
+                .clickable(role = Role.Button) { expanded = !expanded }.semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
             verticalAlignment = Alignment.CenterVertically
         ) {
             SectionTitle("Display & Vibration", Icons.Default.DisplaySettings, modifier = Modifier.weight(1f))
@@ -1115,12 +805,24 @@ fun DisplaySettingsCard(viewModel: MainViewModel) {
             Column {
                 Spacer(Modifier.height(8.dp))
 
+                if (connection == "Connected" && BleForegroundService.bleManager?.supportsBrightness == false) {
+                    Text("Update watch firmware to enable its brightness page and daily schedule.", color = TextSecondary)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Time-based brightness", modifier = Modifier.weight(1f), color = TextPrimary)
+                    Switch(checked = autoBrightness, onCheckedChange = viewModel::setAutoBrightness, modifier = Modifier.semantics { contentDescription = "Time-based brightness" })
+                }
                 // Brightness
                 SettingSlider(
                     label = "Brightness",
                     value = brightness,
                     onValueChange = { viewModel.setBrightness(it) },
                     range = 0f..100f
+                )
+                Text(
+                    "Base brightness: also adjustable on the watch’s last page. Auto adds 15% at noon and lowers it 20% after 7 pm. DND and battery saver can cap it; AOD stays dim.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextTertiary
                 )
                 Spacer(Modifier.height(8.dp))
 
@@ -1143,16 +845,7 @@ fun DisplaySettingsCard(viewModel: MainViewModel) {
                     color = TextSecondary
                 )
                 Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf("Digital", "Minimal", "Classic", "Bold").forEachIndexed { idx, name ->
-                        ChoiceChip(name, selected = watchface == idx, modifier = Modifier.weight(1f)) {
-                            viewModel.setWatchfaceStyle(idx)
-                        }
-                    }
-                }
+                ChoiceOptions(listOf("Digital", "Minimal", "Classic", "Bold"), watchface, viewModel::setWatchfaceStyle)
 
                 Spacer(Modifier.height(12.dp))
                 Divider(color = DividerColor)
@@ -1161,26 +854,13 @@ fun DisplaySettingsCard(viewModel: MainViewModel) {
                 // Always-on display mode
                 Text("Always-on Display", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
                 Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf(
-                        WatchProtocol.Aod.OFF to "Off",
-                        WatchProtocol.Aod.SMART to "Smart",
-                        WatchProtocol.Aod.ALWAYS to "Always"
-                    ).forEach { (mode, name) ->
-                        ChoiceChip(name, selected = aodMode == mode, modifier = Modifier.weight(1f)) {
-                            viewModel.setAodMode(mode)
-                        }
-                    }
-                }
+                ChoiceOptions(listOf("Off", "Smart", "Always"), aodMode, viewModel::setAodMode)
                 Spacer(Modifier.height(6.dp))
                 Text(
                     when (aodMode) {
                         WatchProtocol.Aod.OFF -> "Screen turns off when idle — raise your wrist or press the button. Best battery life."
-                        WatchProtocol.Aod.ALWAYS -> "Dim clock whenever idle. Uses the most battery."
-                        else -> "Dim clock while you wear it; off at night (your DND hours) and when the watch is lying still."
+                        WatchProtocol.Aod.ALWAYS -> "Dim clock when idle; turns off after 10 minutes without movement. Uses the most battery."
+                        else -> "Dim clock while you wear it; off during your DND hours and after 10 minutes without movement."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = TextTertiary
@@ -1190,15 +870,28 @@ fun DisplaySettingsCard(viewModel: MainViewModel) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ChoiceOptions(labels: List<String>, selected: Int, onSelect: (Int) -> Unit) {
+    val columns = if (labels.size > 3 || LocalDensity.current.fontScale > 1.3f) 2 else 3
+    FlowRow(maxItemsInEachRow = columns, horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        labels.forEachIndexed { index, label ->
+            ChoiceChip(label, selected == index, Modifier.weight(1f)) { onSelect(index) }
+        }
+    }
+}
+
 @Composable
 fun ChoiceChip(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     Surface(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
-            .clickable { onClick() },
+            .heightIn(min = 48.dp)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick),
         shape = RoundedCornerShape(10.dp),
         color = if (selected) AccentGreen.copy(alpha = 0.15f) else Bg2,
-        border = BorderStroke(1.dp, if (selected) AccentGreen.copy(alpha = 0.4f) else CardBorder)
+            border = BorderStroke(1.dp, if (selected) AccentGreen else CardBorder)
     ) {
         Text(
             text = label,
@@ -1207,47 +900,30 @@ fun ChoiceChip(label: String, selected: Boolean, modifier: Modifier = Modifier, 
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             fontSize = 12.sp,
             color = if (selected) AccentGreen else TextSecondary,
-            maxLines = 1
+            softWrap = true
         )
     }
 }
 
 @Composable
-fun SettingSlider(
-    label: String,
-    value: Int,
-    onValueChange: (Int) -> Unit,
-    range: ClosedFloatingPointRange<Float>
-) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelMedium,
-            color = TextSecondary,
-            modifier = Modifier.width(80.dp)
-        )
-        Slider(
-            value = value.toFloat(),
-            onValueChange = { onValueChange(it.toInt()) },
-            valueRange = range,
-            modifier = Modifier.weight(1f),
-            colors = SliderDefaults.colors(
-                thumbColor = AccentGreen,
-                activeTrackColor = AccentGreen,
-                inactiveTrackColor = Bg3
-            )
-        )
-        Text(
-            "$value%",
-            fontWeight = FontWeight.Medium,
-            fontSize = 13.sp,
-            color = AccentGreen,
-            modifier = Modifier.width(40.dp),
-            textAlign = androidx.compose.ui.text.style.TextAlign.End
-        )
+fun SettingSlider(label: String, value: Int, onValueChange: (Int) -> Unit, range: ClosedFloatingPointRange<Float>) {
+    Column(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, style = MaterialTheme.typography.titleMedium, color = TextPrimary, modifier = Modifier.weight(1f))
+            Text("$value%", style = MaterialTheme.typography.titleMedium, color = AccentGreen)
+        }
+        Slider(value = value.toFloat().coerceIn(range), onValueChange = { onValueChange(it.toInt()) }, valueRange = range,
+            modifier = Modifier.fillMaxWidth().semantics { contentDescription = label })
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            OutlinedIconButton(onClick = { onValueChange((value - 5).coerceIn(range.start.toInt(), range.endInclusive.toInt())) },
+                enabled = value > range.start, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Default.Remove, "Decrease ${label.lowercase()}")
+            }
+            OutlinedIconButton(onClick = { onValueChange((value + 5).coerceIn(range.start.toInt(), range.endInclusive.toInt())) },
+                enabled = value < range.endInclusive, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Default.Add, "Increase ${label.lowercase()}")
+            }
+        }
     }
 }
 
@@ -1256,16 +932,16 @@ fun SettingSlider(
 // =============================================================================
 
 @Composable
-fun HealthSettingsCard(viewModel: MainViewModel) {
+fun HealthSettingsCard(viewModel: MainViewModel, initiallyExpanded: Boolean = false) {
     val stepGoal by viewModel.stepGoal.collectAsState()
     val unitsImperial by viewModel.unitsImperial.collectAsState()
-    var expanded by remember { mutableStateOf(false) }
+    var expanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
 
     CleanCard {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { expanded = !expanded },
+                .clickable(role = Role.Button) { expanded = !expanded }.semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
             verticalAlignment = Alignment.CenterVertically
         ) {
             SectionTitle("Health & Fitness", Icons.Default.FitnessCenter, modifier = Modifier.weight(1f))
@@ -1303,7 +979,7 @@ fun HealthSettingsCard(viewModel: MainViewModel) {
                     onValueChange = { viewModel.setStepGoal(it.toInt()) },
                     valueRange = 1000f..30000f,
                     steps = 57,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().semantics { contentDescription = "Daily step goal" },
                     colors = SliderDefaults.colors(
                         thumbColor = AccentGreen,
                         activeTrackColor = AccentGreen,
@@ -1312,32 +988,8 @@ fun HealthSettingsCard(viewModel: MainViewModel) {
                 )
                 Spacer(Modifier.height(4.dp))
 
-                // Quick presets
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    listOf(5000, 8000, 10000, 15000).forEach { target ->
-                        val selected = stepGoal == target
-                        Surface(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { viewModel.setStepGoal(target) },
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (selected) AccentGreen.copy(alpha = 0.15f) else Bg2,
-                            border = BorderStroke(1.dp, if (selected) AccentGreen.copy(alpha = 0.4f) else CardBorder)
-                        ) {
-                            Text(
-                                "${target / 1000}k",
-                                modifier = Modifier.padding(vertical = 8.dp),
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                fontSize = 13.sp,
-                                color = if (selected) AccentGreen else TextSecondary
-                            )
-                        }
-                    }
+                ChoiceOptions(listOf("5,000", "8,000", "10,000", "15,000"), listOf(5000, 8000, 10000, 15000).indexOf(stepGoal)) { index ->
+                    viewModel.setStepGoal(listOf(5000, 8000, 10000, 15000)[index])
                 }
 
                 Spacer(Modifier.height(12.dp))
@@ -1363,9 +1015,10 @@ fun HealthSettingsCard(viewModel: MainViewModel) {
                     }
                     Switch(
                         checked = unitsImperial,
+                        modifier = Modifier.semantics { contentDescription = "Imperial units" },
                         onCheckedChange = { viewModel.setUnitsImperial(it) },
                         colors = SwitchDefaults.colors(
-                            checkedThumbColor = Color.White,
+                            checkedThumbColor = OnAccent,
                             checkedTrackColor = AccentGreen,
                             uncheckedThumbColor = TextSecondary,
                             uncheckedTrackColor = Bg3,
@@ -1385,119 +1038,53 @@ fun HealthSettingsCard(viewModel: MainViewModel) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DndSettingsCard(viewModel: MainViewModel) {
-    val dndEnabled by viewModel.dndEnabled.collectAsState()
+    val enabled by viewModel.dndEnabled.collectAsState()
     val startH by viewModel.dndStartHour.collectAsState()
     val startM by viewModel.dndStartMin.collectAsState()
     val endH by viewModel.dndEndHour.collectAsState()
     val endM by viewModel.dndEndMin.collectAsState()
-
-    fun pad(n: Int) = n.toString().padStart(2, '0')
-
+    var pickingStart by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    val is24Hour = android.text.format.DateFormat.is24HourFormat(LocalContext.current)
+    fun time(hour: Int, minute: Int) = String.format(Locale.getDefault(), "%02d:%02d", hour, minute)
     CleanCard {
-        SectionTitle("Do Not Disturb", Icons.Default.DoDisturbAlt)
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    "Scheduled DND",
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 14.sp,
-                    color = TextPrimary
-                )
-                Text(
-                    "Silence notifications between hours",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary
-                )
+        SectionTitle("Quiet hours", Icons.Default.DoNotDisturbOn)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Scheduled DND", style = MaterialTheme.typography.titleMedium, color = TextPrimary)
+                Text("Silence watch notifications during your quiet hours.",
+                    style = MaterialTheme.typography.bodyMedium, color = TextSecondary)
             }
-            Switch(
-                checked = dndEnabled,
-                onCheckedChange = { viewModel.setDndEnabled(it) },
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = Color.White,
-                    checkedTrackColor = AccentGreen,
-                    uncheckedThumbColor = TextSecondary,
-                    uncheckedTrackColor = Bg3,
-                    uncheckedBorderColor = CardBorder
-                )
-            )
+            Switch(enabled, onCheckedChange = viewModel::setDndEnabled,
+                modifier = Modifier.semantics { contentDescription = "Scheduled do not disturb" })
         }
-        AnimatedVisibility(visible = dndEnabled) {
-            Column(modifier = Modifier.padding(top = 12.dp)) {
-                Divider(color = DividerColor)
-                Spacer(Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Start", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
-                        var sExpanded by remember { mutableStateOf(false) }
-                        ExposedDropdownMenuBox(expanded = sExpanded, onExpandedChange = { sExpanded = it }) {
-                            OutlinedTextField(
-                                value = "${pad(startH)}:${pad(startM)}",
-                                onValueChange = {},
-                                readOnly = true,
-                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = sExpanded) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .menuAnchor(),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    unfocusedContainerColor = Bg2.copy(alpha = 0.5f),
-                                    unfocusedBorderColor = CardBorder,
-                                    focusedBorderColor = AccentGreen
-                                )
-                            )
-                            ExposedDropdownMenu(expanded = sExpanded, onDismissRequest = { sExpanded = false }) {
-                                (0 until 24).forEach { h ->
-                                    listOf(0, 15, 30, 45).forEach { m ->
-                                        DropdownMenuItem(
-                                            text = { Text("${pad(h)}:${pad(m)}") },
-                                            onClick = { viewModel.setDndStart(h, m); sExpanded = false }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("End", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
-                        var eExpanded by remember { mutableStateOf(false) }
-                        ExposedDropdownMenuBox(expanded = eExpanded, onExpandedChange = { eExpanded = it }) {
-                            OutlinedTextField(
-                                value = "${pad(endH)}:${pad(endM)}",
-                                onValueChange = {},
-                                readOnly = true,
-                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = eExpanded) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .menuAnchor(),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    unfocusedContainerColor = Bg2.copy(alpha = 0.5f),
-                                    unfocusedBorderColor = CardBorder,
-                                    focusedBorderColor = AccentGreen
-                                )
-                            )
-                            ExposedDropdownMenu(expanded = eExpanded, onDismissRequest = { eExpanded = false }) {
-                                (0 until 24).forEach { h ->
-                                    listOf(0, 15, 30, 45).forEach { m ->
-                                        DropdownMenuItem(
-                                            text = { Text("${pad(h)}:${pad(m)}") },
-                                            onClick = { viewModel.setDndEnd(h, m); eExpanded = false }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
+        AnimatedVisibility(enabled) {
+            Column {
+                HorizontalDivider(color = DividerColor, modifier = Modifier.padding(vertical = 20.dp))
+                Text("Starts", style = MaterialTheme.typography.labelLarge, color = TextSecondary)
+                OutlinedButton(onClick = { pickingStart = true }, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                    .semantics { contentDescription = "Set quiet hours start" }) {
+                    Icon(Icons.Default.Bedtime, null); Spacer(Modifier.width(12.dp)); Text(time(startH, startM))
+                }
+                Spacer(Modifier.height(16.dp))
+                Text("Ends", style = MaterialTheme.typography.labelLarge, color = TextSecondary)
+                OutlinedButton(onClick = { pickingStart = false }, modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                    .semantics { contentDescription = "Set quiet hours end" }) {
+                    Icon(Icons.Default.WbSunny, null); Spacer(Modifier.width(12.dp)); Text(time(endH, endM))
                 }
             }
         }
+    }
+    pickingStart?.let { start ->
+        val state = rememberTimePickerState(initialHour = if (start) startH else endH,
+            initialMinute = if (start) startM else endM, is24Hour = is24Hour)
+        AlertDialog(onDismissRequest = { pickingStart = null },
+            title = { Text(if (start) "Quiet hours start" else "Quiet hours end") },
+            text = { TimeInput(state) },
+            confirmButton = { TextButton(onClick = {
+                if (start) viewModel.setDndStart(state.hour, state.minute) else viewModel.setDndEnd(state.hour, state.minute)
+                pickingStart = null
+            }) { Text("Save") } },
+            dismissButton = { TextButton(onClick = { pickingStart = null }) { Text("Cancel") } })
     }
 }
 
@@ -1505,14 +1092,14 @@ fun DndSettingsCard(viewModel: MainViewModel) {
 // Actions & Tests
 // =============================================================================
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun TestActionsCard(viewModel: MainViewModel) {
+fun TestActionsCard(viewModel: MainViewModel, initiallyExpanded: Boolean = false) {
     val context = LocalContext.current
-    var message by remember { mutableStateOf("Hello from Smartwatch!") }
-    var appName by remember { mutableStateOf("Custom") }
+    var message by rememberSaveable { mutableStateOf("Hello from Smartwatch!") }
+    var appName by rememberSaveable { mutableStateOf("Custom") }
     var expanded by remember { mutableStateOf(false) }
-    var sectionExpanded by remember { mutableStateOf(false) }
+    var sectionExpanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
 
     val quickApps = listOf(
         "Custom", "WhatsApp", "Gmail", "Messages", "Instagram", "Telegram", "Phone", "Spotify", "System"
@@ -1522,7 +1109,7 @@ fun TestActionsCard(viewModel: MainViewModel) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { sectionExpanded = !sectionExpanded },
+                .clickable(role = Role.Button) { sectionExpanded = !sectionExpanded }.semantics { stateDescription = if (sectionExpanded) "Expanded" else "Collapsed" },
             verticalAlignment = Alignment.CenterVertically
         ) {
             SectionTitle("Actions & Tests", Icons.Default.PlayArrow, modifier = Modifier.weight(1f))
@@ -1598,7 +1185,7 @@ fun TestActionsCard(viewModel: MainViewModel) {
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AccentGreen,
-                        contentColor = Color.White
+                        contentColor = OnAccent
                     ),
                     shape = RoundedCornerShape(12.dp),
                     contentPadding = PaddingValues(vertical = 12.dp)
@@ -1618,7 +1205,9 @@ fun TestActionsCard(viewModel: MainViewModel) {
                     color = TextSecondary
                 )
                 Spacer(Modifier.height(8.dp))
-                Row(
+                FlowRow(
+                    maxItemsInEachRow = if (LocalDensity.current.fontScale > 1.3f) 1 else 3,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -1673,13 +1262,13 @@ data class AppInfo(val pkg: String, val label: String, val icon: Drawable)
 
 @SuppressLint("QueryPermissionsNeeded")
 @Composable
-fun AppsFilterCard(viewModel: MainViewModel) {
+fun AppsFilterCard(viewModel: MainViewModel, initiallyExpanded: Boolean = false) {
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val allowed by viewModel.allowedApps.collectAsState()
-    var query by remember { mutableStateOf("") }
-    var onlyAllowed by remember { mutableStateOf(false) }
-    var sectionExpanded by remember { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var onlyAllowed by rememberSaveable { mutableStateOf(false) }
+    var sectionExpanded by rememberSaveable { mutableStateOf(initiallyExpanded) }
 
     // Load apps asynchronously to avoid blocking UI
     var installedApps by remember { mutableStateOf<List<AppInfo>>(emptyList()) }
@@ -1719,17 +1308,18 @@ fun AppsFilterCard(viewModel: MainViewModel) {
             matchQ && matchA
         }
     }
+    val enabledInstalled = remember(installedApps, allowed) { installedApps.count { it.pkg in allowed } }
 
     CleanCard {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { sectionExpanded = !sectionExpanded },
+                .clickable(role = Role.Button) { sectionExpanded = !sectionExpanded }.semantics { stateDescription = if (sectionExpanded) "Expanded" else "Collapsed" },
             verticalAlignment = Alignment.CenterVertically
         ) {
             SectionTitle("Notification Filters", Icons.Default.Apps, modifier = Modifier.weight(1f))
             Text(
-                "${allowed.size}",
+                "$enabledInstalled",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = AccentGreen,
@@ -1766,7 +1356,7 @@ fun AppsFilterCard(viewModel: MainViewModel) {
                     }
                 } else {
                     Text(
-                        "${allowed.size} of ${installedApps.size} apps enabled",
+                        "$enabledInstalled of ${installedApps.size} apps enabled",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextTertiary,
                         modifier = Modifier.padding(bottom = 8.dp)
@@ -1775,8 +1365,12 @@ fun AppsFilterCard(viewModel: MainViewModel) {
                         value = query,
                         onValueChange = { query = it },
                         modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("Search apps…", color = TextTertiary) },
+                        label = { Text("Search apps") },
+                        placeholder = { Text("App name or package") },
                         leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TextTertiary) },
+                        trailingIcon = if (query.isNotEmpty()) {
+                            { IconButton(onClick = { query = "" }) { Icon(Icons.Default.Close, "Clear search") } }
+                        } else null,
                         colors = OutlinedTextFieldDefaults.colors(
                             unfocusedContainerColor = Bg2.copy(alpha = 0.5f),
                             focusedContainerColor = Bg2.copy(alpha = 0.7f),
@@ -1834,7 +1428,8 @@ fun AppsFilterCard(viewModel: MainViewModel) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clickable { viewModel.toggleApp(app.pkg) }
+                                        .toggleable(value = app.pkg in allowed, role = Role.Checkbox, onValueChange = { viewModel.toggleApp(app.pkg) })
+                                        .heightIn(min = 64.dp)
                                         .padding(vertical = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
@@ -1844,14 +1439,14 @@ fun AppsFilterCard(viewModel: MainViewModel) {
                                         Text(
                                             text = app.label,
                                             fontWeight = FontWeight.Medium,
-                                            fontSize = 13.sp,
+                                            fontSize = 14.sp,
                                             color = TextPrimary,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
                                             text = app.pkg,
-                                            fontSize = 10.sp,
+                                            fontSize = 12.sp,
                                             color = TextTertiary,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
@@ -1859,11 +1454,11 @@ fun AppsFilterCard(viewModel: MainViewModel) {
                                     }
                                     Checkbox(
                                         checked = app.pkg in allowed,
-                                        onCheckedChange = { viewModel.toggleApp(app.pkg) },
+                                        onCheckedChange = null,
                                         colors = CheckboxDefaults.colors(
                                             checkedColor = AccentGreen,
                                             uncheckedColor = TextTertiary,
-                                            checkmarkColor = Color.White
+                                            checkmarkColor = OnAccent
                                         )
                                     )
                                 }
@@ -1956,7 +1551,7 @@ fun TroubleshootCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { expanded = !expanded },
+                .clickable(role = Role.Button) { expanded = !expanded }.semantics { stateDescription = if (expanded) "Expanded" else "Collapsed" },
             verticalAlignment = Alignment.CenterVertically
         ) {
             SectionTitle("Troubleshooting", Icons.Default.Build, modifier = Modifier.weight(1f))
@@ -2017,8 +1612,8 @@ fun TroubleshootStep(
         }
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, fontWeight = FontWeight.Medium, fontSize = 13.sp, color = TextPrimary)
-            Text(body, style = MaterialTheme.typography.bodySmall, color = TextSecondary, fontSize = 11.sp)
+            Text(title, fontWeight = FontWeight.Medium, fontSize = 14.sp, color = TextPrimary)
+            Text(body, style = MaterialTheme.typography.bodySmall, color = TextSecondary, fontSize = 12.sp)
         }
         action()
     }

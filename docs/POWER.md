@@ -1,5 +1,10 @@
 # Power and Battery Life
 
+**2026-10-31 audit:** the owner reports about 18 hours with Smart AOD.
+The previous 3–6 day estimate below was not measured and did not match that
+experience. See [the current audit](SOFTWARE_POWER_AUDIT_2026-10-31.md) for
+confirmed faults, installed fixes, device evidence and the measurement plan.
+
 The watch runs on a 450 mAh, 3.7 V LiPo. Before this rework a charge lasted
 **under 12 hours**, which means it averaged more than 37 mA. This page explains
 where that went, how commercial watches avoid it, what the firmware does now,
@@ -90,9 +95,9 @@ That floor is fine for days of battery, not weeks (see
 | Not worn / night | same as worn | ~0.5 mA, deep sleep |
 
 A typical day is about 16 h worn with Smart AOD and 8 h asleep on the
-nightstand. That should land somewhere around **3–6 days**; it depends mostly
-on how much current your OLED draws in AOD and how often the screen lights.
-These are estimates. The two measurements below will give the real numbers.
+nightstand. The earlier **3–6 day** projection was unverified and must not be used as an
+expected runtime. The owner currently reports roughly **18 hours**. Firmware
+fixes require a repeatable discharge/current test before stating an improvement.
 
 ## Measuring
 
@@ -134,7 +139,9 @@ These are estimates. The two measurements below will give the real numbers.
    ```
    [Power] up 5400s | screen bright 210s dim 80s aod 4900s off 210s | loop wakes 21000 | battery 3954 mV | light sleep on | deep sleeps 2
    ```
-   At boot, check for `[Power] PM on, light sleep ON`. The stock-core build
+   At boot, check for `[Power] PM on, light sleep ON`. This confirms configuration,
+   not measured sleep residency. The added render counter and motor/USB/OTA lock
+   flags help identify software activity; they are not current measurements. The stock-core build
    prints `Stock core: no light sleep` instead.
 
 ## Living with light sleep
@@ -143,12 +150,13 @@ These are estimates. The two measurements below will give the real numbers.
   stays awake in these cases:
   - For 15 s after every boot.
   - While a computer is attached.
-  - While it's charging. On external power that costs the battery nothing.
-  - For 2 min after the battery voltage jumps. That's how it notices a
-    charger being plugged into a sleeping watch, and it checks every 2 s,
-    inside the few seconds a computer keeps retrying the USB connection.
-    Bench-tested: unplugging and replugging a light-sleeping watch got the
-    serial port back without a reboot.
+  - For 10 s after a possible plug-in: a sudden voltage jump between
+    adjacent readings at a stable OLED load. Checks run every 2 s, and
+    discovery windows are rate limited to once per 2 min. Voltage recovery
+    after dimming is not proof of a charger and does not renew the USB lock.
+    The updated firmware enumerated again after a live unplug/replug check.
+    Full-battery and different-charger conditions still need testing; hold both
+    buttons or press RESET if a computer does not enumerate the watch.
   - For 10 min after you **hold both buttons for 2 s** ("USB mode"). If the
     computer still doesn't see the watch, press RESET on the XIAO.
 - **Waking from deep sleep.** Only the **bottom** button and movement can wake

@@ -125,3 +125,34 @@ image with ESP-IDF's app description), never `firmware.factory.bin`.
 2. Update the `BLE_*_UUID` macros in `firmware/smartwatch/config.h`
 3. Update `SERVICE_UUID`, `CHAR_UUID`, `MEDIA_CHAR_UUID` in `WatchBleManager.kt`
 4. Reflash firmware + reinstall the Android app.
+
+## Protocol 2 agenda and brightness extensions (1.2.0)
+
+Authenticated `HELLO|phone|2` receives `INFO|2|<8 hex build hash>|<capabilities>`.
+Capability bit 16 enables atomic agenda windows; bit 32 enables brightness sync.
+These supplement existing bits (1 receipts, 2 owner-bound OTA, 4 boot healthy,
+8 authorized owner). Mutations use the existing `SEQ|id|payload` / `ACK|id|OK`
+receipt path. The Mac media protocol is unchanged.
+
+| Phone → watch payload | Meaning |
+|---|---|
+| `ABEGIN\|id\|day\|date\|offset\|total\|count\|allDayTotal\|utcStart\|utcEnd\|utcOffset` | Begin one day's window; day 0 today / 1 tomorrow, count ≤32. Date is the local calendar date represented as UTC midnight. UTC start/end delimit the actual local day, including 23/25-hour DST days. |
+| `AITEM\|id\|index\|startUtc\|endUtc\|allDay\|identity\|startOffset\|endOffset\|title\|place` | Indexed occurrence, relative to this window; identity is CRC32 of its source UID + occurrence start, otherwise calendar/event/start. Event offsets are signed seconds. |
+| `AEND\|id` | Commit only after every item validates and arrives. A partial or stale snapshot is rejected. |
+| `ASTATE\|day\|status` | 1 missing calendar permission, 2 query failure. Retain last good cache. |
+| `BGET` | Request the watch's persisted brightness state. |
+| `BRIGHT\|revision\|base\|auto` | Base 0–100, auto 0/1. While a physical watch edit is pending, revision and values must acknowledge that exact edit. |
+
+Snapshot IDs are increasing per connection; a new phone handshake resets transfer
+ordering while retaining the live cache. Today and tomorrow stage independently.
+The sender queues one continuation at a time, allowing calls to preempt. Legacy
+AGENDA/EVT is used only when the capability is absent. A new app leaves CONFIG's
+brightness field empty for a brightness-capable watch; BRIGHT owns that setting.
+
+| Watch → phone bytes | Meaning |
+|---|---|
+| `[105, base, auto, pending, revision LE u32]` | Current saved brightness and any pending physical edit. |
+| `[106, day, cursor LE u16, identity LE u32, startUtc LE u32, fetch]` | Browse selection/window request. Cursor 65535 focuses the next timed event. Identity/start preserve selection after edits. Fetch 0 records selection without sending a window; 1 requests it. |
+
+Command 104 remains power statistics. Full-day totals fit unsigned 16-bit counts;
+an excessive provider result is reported as a query failure, never silently cut.

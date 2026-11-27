@@ -36,6 +36,7 @@ char     navEta[48] = "";
 uint8_t  navTurn = 0;
 uint32_t navUpdatedMs = 0;
 
+calendar::Store agendaStore;
 AgendaEvent agenda[AGENDA_MAX];
 uint8_t     agendaCount = 0;
 bool        agendaKnown = false;

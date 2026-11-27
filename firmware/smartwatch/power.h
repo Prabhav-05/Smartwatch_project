@@ -22,13 +22,13 @@
 // 3. Deep sleep when the watch isn't worn: still for OFFWRIST_SLEEP_MS
 //    (NIGHT_SLEEP_MS inside the DND window) → state saved, panel off,
 //    Bluetooth off, only the RTC and the MPU's motion detector running. The
-//    top button or picking the watch up reboots it; setup() then skips the
+//    bottom button or picking the watch up reboots it; setup() then skips the
 //    splash and the boot buzz.
 
 void powerSetup();               // first thing in setup()
 bool powerWokeFromDeepSleep();   // this boot is a wake from deep sleep
-bool powerWokeByButton();        // …and the top button did it (else movement)
-bool powerLightSleepEnabled();   // automatic light sleep is active
+bool powerWokeByButton();        // …and the bottom button did it (else movement)
+bool powerLightSleepEnabled();   // configured; does not measure actual sleep residency
 
 // ---- loop() scheduling (main task) ------------------------------------------
 void powerWakeWithin(uint32_t ms);  // run loop() again within ms
@@ -61,5 +61,5 @@ uint32_t powerLoopWakes();  // loop() passes since boot
 // ---- Bench tests (serial commands, see buttonTick) -----------------------------
 // 'z': light sleep for ms even with USB attached (serial is gone meanwhile).
 void powerSleepTest(uint32_t ms);
-// 'Z': deep sleep now (wake: top button, movement, or the reset button).
+// 'Z': deep sleep now (wake: bottom button, movement with a working INT, or reset).
 void powerDeepSleepNow();

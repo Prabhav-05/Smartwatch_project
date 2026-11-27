@@ -1,6 +1,8 @@
 #include "battery.h"
 #include "ble_notify.h"
 #include "config.h"
+#include "charge_policy.h"
+#include "usb_recovery_policy.h"
 #include "display.h"
 #include "motor.h"
 #include "power.h"
@@ -17,15 +19,12 @@
 // battery.cpp — sampling, smoothing, state of charge, alerts, saver
 // =============================================================================
 
-#define HISTORY_LEN 3  // samples kept for the charging trend (~3 min)
 
 static int      emaMv = -1;
-static int      history[HISTORY_LEN];
-static uint8_t  historyHead = 0;
-static uint8_t  historyCount = 0;
 static uint32_t lastSampleMs = 0;
 static uint32_t lastPlugCheckMs = 0;
-static bool     trendCharging = false;
+static ChargeEstimate chargeEstimate;
+static UsbRecoveryDetector usbRecovery;
 static bool     lastUsb = false;
 static uint8_t  badReads = 0;
 // RTC memory: deep sleep must not re-arm alerts already shown this discharge.
@@ -63,10 +62,20 @@ static void alert(const char *msg, bool urgent) {
   else        motorPulse();
 }
 
+static void observeUsbRecovery(int mv) {
+  // Off differs from AOD even if both use the same contrast register.
+  const uint16_t load = displayCurrentContrast() | (isDisplayOff() ? 0x100 : 0);
+  if (usbRecovery.observe(mv, load, millis()) && !usbHostPresent()) {
+    Serial.println("[Battery] Adjacent voltage rise: short USB discovery window (power unconfirmed)");
+    powerUsbStayAwake(USB_AWAKE_AFTER_PLUG_MS);
+  }
+}
+
 static void sample() {
 #if PIN_BATTERY_ADC >= 0
   lastUsb = usbHostPresent();
   int mv = readPinMv() * BATTERY_DIVIDER_RATIO;
+  observeUsbRecovery(mv);
 
   // A floating or miswired pin reads nonsense — never show it as a percentage.
   if (mv < 2800 || mv > 4500) {
@@ -82,24 +91,23 @@ static void sample() {
   badReads = 0;
   emaMv = (emaMv < 0) ? mv : (emaMv * 3 + mv) / 4;
 
-  // Charging trend: compare with the reading ~2 minutes ago.
-  int oldest = (historyCount == HISTORY_LEN) ? history[historyHead] : (historyCount ? history[0] : mv);
-  history[historyHead] = mv;
-  historyHead = (uint8_t)((historyHead + 1) % HISTORY_LEN);
-  if (historyCount < HISTORY_LEN) historyCount++;
-  int delta = mv - oldest;
-  if (delta >= 25 && mv >= 3900) trendCharging = true;
-  else if (delta <= -15)         trendCharging = false;
-
-  bool charging = lastUsb || trendCharging || emaMv >= 4230;
+  // This estimate expires instead of treating a flat full-charge plateau as
+  // permanent external power. There is no physical charger-status input.
+  bool charging = chargeEstimate.observe(mv, lastUsb, millis());
 
   int pct = lipoPercentFromMv(emaMv);
   // While discharging, ignore small upward wobbles (voltage recovers a little
   // after the screen dims), so the number doesn't bounce 61→62→61.
+  // Only suppress when we're confident we're NOT charging (both USB and trend
+  // are false) to avoid locking the number during the slow CV charge phase.
   if (!charging && watchBatteryPct >= 0 && pct > watchBatteryPct && pct - watchBatteryPct < 3)
     pct = watchBatteryPct;
 
-  if (pct != watchBatteryPct || charging != watchCharging) markScreenDirty();
+  if (pct != watchBatteryPct || charging != watchCharging) {
+    // Voltage recovery after dimming can look like charging. Status changes
+    // refresh an existing AOD without waking a powered-down panel.
+    markScreenDirty(true);
+  }
   watchBatteryPct = pct;
   watchCharging = charging;
 
@@ -180,13 +188,7 @@ void batteryTick() {
     // while the chip is awake, so stay up long enough for a computer to see it.
     lastPlugCheckMs = now;
     int mv = readPinMv() * BATTERY_DIVIDER_RATIO;
-    if (emaMv > 0 && mv - emaMv >= BATTERY_PLUG_JUMP_MV && mv <= 4500) {
-      Serial.printf("[Battery] +%d mV step: charger plugged in\n", mv - emaMv);
-      powerUsbStayAwake(USB_AWAKE_AFTER_PLUG_MS);
-      trendCharging = true;  // the trend clears it again if the voltage falls
-      lastSampleMs = now;
-      sample();
-    }
+    observeUsbRecovery(mv);
   }
   uint32_t next = msUntil(now, lastSampleMs, interval);
   uint32_t plug = msUntil(now, lastPlugCheckMs, BATTERY_PLUG_CHECK_MS);

@@ -6,6 +6,9 @@
 #include "screen.h"
 
 #include <Arduino.h>
+#ifndef GAME_PREVIEW
+#include <Preferences.h>
+#endif
 
 // =============================================================================
 // timers.cpp — see timers.h
@@ -47,6 +50,31 @@ static uint32_t   tTotalMs = 0;
 static uint32_t   tEndMs = 0;   // running: when it ends
 static uint32_t   tLeftMs = 0;  // paused: what was left
 
+void timersSetup() {
+#ifndef GAME_PREVIEW
+  Preferences prefs;
+  if (!prefs.begin("timers_v1", true)) return;
+  const uint32_t total = prefs.getULong("total", 0);
+  const uint32_t left = prefs.getULong("left", 0);
+  preset = prefs.getUChar("preset", TIMER_DEFAULT_PRESET) % PRESET_COUNT;
+  prefs.end();
+  if (total > 0 && total <= 3600000UL && left > 0 && left <= total) {
+    tTotalMs = total; tLeftMs = left; tState = TIMER_PAUSED;
+  }
+#endif
+}
+void timersPersist() {
+#ifndef GAME_PREVIEW
+  Preferences prefs;
+  if (!prefs.begin("timers_v1", false)) { Serial.println("[Timer] Cannot save timer"); return; }
+  const uint32_t left = tState == TIMER_IDLE ? 0 : timerRemainingMs();
+  prefs.putULong("total", tTotalMs);
+  prefs.putULong("left", left);
+  prefs.putUChar("preset", preset);
+  prefs.end();
+#endif
+}
+
 TimerState timerState() { return tState; }
 
 uint32_t timerTotalMs() {
@@ -63,7 +91,7 @@ uint32_t timerRemainingMs() {
 }
 
 void timerNextPreset() {
-  if (tState == TIMER_IDLE) preset = (uint8_t)((preset + 1) % PRESET_COUNT);
+  if (tState == TIMER_IDLE) { preset = (uint8_t)((preset + 1) % PRESET_COUNT); timersPersist(); }
 }
 
 void timerStartPause() {
@@ -82,12 +110,13 @@ void timerStartPause() {
       tState = TIMER_RUNNING;
       break;
   }
+  timersPersist();
   powerWakeWithin(0);
 }
 
-void timerCancel() { tState = TIMER_IDLE; }
+void timerCancel() { tState = TIMER_IDLE; timersPersist(); }
 
-bool timersBusy() { return swRunning || tState != TIMER_IDLE; }
+bool timersBusy() { return swRunning || tState == TIMER_RUNNING; }
 
 // ---- Move reminder --------------------------------------------------------------
 // MOVE_ACTIVE_STEPS steps count as "moved"; MOVE_REMINDER_MS without that, while
@@ -124,6 +153,7 @@ void timersTick() {
     const int32_t left = (int32_t)(tEndMs - now);
     if (left <= 0) {
       tState = TIMER_IDLE;
+      timersPersist();
       char sub[24];
       snprintf(sub, sizeof(sub), "%lu min timer", (unsigned long)(tTotalMs / 60000UL));
       Serial.printf("[Timer] Done (%s)\n", sub);

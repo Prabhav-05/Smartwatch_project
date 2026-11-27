@@ -2,10 +2,12 @@ package com.smartwatch.companion
 
 import android.Manifest
 import android.content.ContentValues
+import android.content.res.ColorStateList
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.media.MediaActionSound
 import android.os.Bundle
 import android.provider.MediaStore
@@ -27,6 +29,7 @@ import androidx.camera.view.CameraController
 import androidx.camera.view.LifecycleCameraController
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -67,6 +70,12 @@ class CameraActivity : ComponentActivity() {
         setShowWhenLocked(true)
         setTurnScreenOn(true)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.statusBarColor = Color.BLACK
+        window.navigationBarColor = Color.BLACK
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
         setContentView(buildLayout())
 
         pendingCapture = intent.getBooleanExtra(EXTRA_CAPTURE, false)
@@ -182,9 +191,15 @@ class CameraActivity : ComponentActivity() {
     private fun textButton(label: String, onClick: () -> Unit) = TextView(this).apply {
         text = label
         setTextColor(Color.WHITE)
-        textSize = 16f
+        textSize = 14f
         gravity = Gravity.CENTER
         setPadding(dp(16), dp(12), dp(16), dp(12))
+        minHeight = dp(48)
+        isFocusable = true
+        contentDescription = if (label == "Switch") "Switch camera" else label
+        background = RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), GradientDrawable().apply {
+            setColor(0xFF26322A.toInt()); cornerRadius = dp(24).toFloat()
+        }, null)
         setOnClickListener { onClick() }
     }
 
@@ -202,10 +217,11 @@ class CameraActivity : ComponentActivity() {
 
         statusView = TextView(this).apply {
             setTextColor(Color.WHITE)
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            setBackgroundColor(0x88000000.toInt())
+            textSize = 15f
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(20))
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setBackgroundColor(0xCC101713.toInt())
         }
         root.addView(statusView, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP))
 
@@ -213,22 +229,23 @@ class CameraActivity : ComponentActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(24))
-            setBackgroundColor(0x66000000)
+            setBackgroundColor(0xF0101713.toInt())
         }
         bar.addView(textButton("Close") { finish() }, LinearLayout.LayoutParams(0, WRAP, 1f))
 
         val shutter = View(this).apply {
-            background = GradientDrawable().apply {
+            background = RippleDrawable(ColorStateList.valueOf(0x33216142), GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.WHITE)
-                setStroke(dp(4), 0xFF10B981.toInt())
-            }
+                setStroke(dp(4), 0xFFB9E6A8.toInt())
+            }, null)
+            isFocusable = true
             contentDescription = "Take photo"
             setOnClickListener { takePhoto() }
         }
         bar.addView(shutter, LinearLayout.LayoutParams(dp(72), dp(72)))
 
-        bar.addView(textButton("Flip") { flipCamera() }, LinearLayout.LayoutParams(0, WRAP, 1f))
+        bar.addView(textButton("Switch") { flipCamera() }, LinearLayout.LayoutParams(0, WRAP, 1f))
         root.addView(bar, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
         return root
     }

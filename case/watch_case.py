@@ -19,6 +19,12 @@ Every number that matters is a named parameter below — change it, re-run.
 """
 
 import sys
+import math
+import os
+import json
+import hashlib
+import tempfile
+import uuid
 from pathlib import Path
 
 import cadquery as cq
@@ -348,16 +354,21 @@ def make_fit_coupon(body, back, cap):
 def overlap_volume(a, b):
     try:
         common = a.val().intersect(b.val())
-        return abs(common.Volume())
-    except Exception:
-        return 0.0
+        volume = abs(common.Volume())
+        if not math.isfinite(volume):
+            raise ValueError("non-finite intersection volume")
+        return volume
+    except Exception as error:
+        raise RuntimeError("Geometry intersection failed; fit is not validated") from error
 
 
 def min_distance(a, b):
     from OCP.BRepExtrema import BRepExtrema_DistShapeShape
     d = BRepExtrema_DistShapeShape(a.val().wrapped, b.val().wrapped)
     d.Perform()
-    return d.Value() if d.IsDone() else float("nan")
+    if not d.IsDone() or not math.isfinite(d.Value()) or d.Value() < 0:
+        raise RuntimeError("Geometry distance failed; fit is not validated")
+    return d.Value()
 
 
 def report(body, back, caps, comps):
@@ -394,7 +405,7 @@ def report(body, back, caps, comps):
         valid = solid.isValid()
         vol = solid.Volume() / 1000.0  # cm3
         print(f"  {name:<11} valid={valid}  volume {vol:5.2f} cm3  (~{vol * 1.27:4.1f} g PETG / {vol * 1.24:4.1f} g PLA, solid)")
-        ok = ok and valid
+        ok = ok and valid and math.isfinite(vol) and vol > 0
 
     print("\nSize")
     print(f"  case {OUT_X:.1f} x {OUT_Y:.1f} mm, lug-to-lug {OUT_Y + 2 * HORN_L:.1f} mm, "
@@ -415,41 +426,42 @@ def on_bed(wp):
     return wp.translate((-bb.center.x, -bb.center.y, -bb.zmin))
 
 
-def export(wp, name, print_wp):
+def export(wp, name, print_wp, directory):
     """STEP in the assembled position (for CAD); STL in print orientation."""
-    cq.exporters.export(wp, str(OUT_DIR / f"{name}.step"))
-    cq.exporters.export(print_wp, str(OUT_DIR / f"{name}.stl"), tolerance=0.02, angularTolerance=0.15)
+    cq.exporters.export(wp, str(directory / f"{name}.step"))
+    cq.exporters.export(print_wp, str(directory / f"{name}.stl"), tolerance=0.02, angularTolerance=0.15)
 
 
-def main():
-    OUT_DIR.mkdir(exist_ok=True)
-    (OUT_DIR / "parts").mkdir(exist_ok=True)
-
+def build_validated_revision(output_dir):
+    """No files are exported until every fit check has succeeded."""
     body = make_body()
     back = make_back()
     caps = [make_button_cap(y) for y in BTN_YS]
     cap = caps[0]
     comps = components()
 
-    ok = report(body, back, caps, comps)
+    if not report(body, back, caps, comps):
+        raise RuntimeError("FIT CHECK FAILED — no printable files published")
+    output_dir.mkdir(exist_ok=True)
+    (output_dir / "parts").mkdir(exist_ok=True)
 
-    export(body, "body", on_bed(body.rotate((0, 0, 0), (1, 0, 0), 180)))   # face down, no supports
-    export(back, "back", on_bed(back))                                     # flat
-    export(cap, "button_cap", on_bed(cap.rotate((0, 0, 0), (0, 1, 0), -90)))  # flange down
-    cq.exporters.export(make_fit_coupon(body, back, cap), str(OUT_DIR / "fit_coupon.stl"),
+    export(body, "body", on_bed(body.rotate((0, 0, 0), (1, 0, 0), 180)), output_dir)   # face down, no supports
+    export(back, "back", on_bed(back), output_dir)                                     # flat
+    export(cap, "button_cap", on_bed(cap.rotate((0, 0, 0), (0, 1, 0), -90)), output_dir)  # flange down
+    cq.exporters.export(make_fit_coupon(body, back, cap), str(output_dir / "fit_coupon.stl"),
                         tolerance=0.02, angularTolerance=0.15)
 
     # Individual solids for renders, plus exact cross-sections (cut here, in
     # CadQuery, so the renderer doesn't have to do boolean cuts on meshes).
     all_parts = [("body", body), ("back", back), ("cap", caps[0]), ("cap2", caps[1]), *comps.items()]
     for name, wp in all_parts:
-        cq.exporters.export(wp, str(OUT_DIR / "parts" / f"{name}.stl"), tolerance=0.05, angularTolerance=0.2)
+        cq.exporters.export(wp, str(output_dir / "parts" / f"{name}.stl"), tolerance=0.05, angularTolerance=0.2)
     for tag, y_cut in SECTIONS.items():
         keep = box_at((200, 200, 200), -100, y_cut - 200, -100)   # everything at y <= y_cut
         for name, wp in all_parts:
             cut = wp.intersect(keep)
             if cut.val().Volume() > 1e-3:
-                cq.exporters.export(cut, str(OUT_DIR / "parts" / f"{tag}__{name}.stl"),
+                cq.exporters.export(cut, str(output_dir / "parts" / f"{tag}__{name}.stl"),
                                     tolerance=0.05, angularTolerance=0.2)
 
     # Assembly for Onshape
@@ -467,15 +479,59 @@ def main():
     for name, wp in comps.items():
         assy.add(wp, name=name, color=cq.Color(*colors[name]))
     if hasattr(assy, "export"):
-        assy.export(str(OUT_DIR / "assembly.step"))
+        assy.export(str(output_dir / "assembly.step"))
     else:  # CadQuery < 2.5
-        assy.save(str(OUT_DIR / "assembly.step"))
+        assy.save(str(output_dir / "assembly.step"))
 
-    print(f"\nWrote files to {OUT_DIR}")
-    if not ok:
-        print("FIT CHECK FAILED — see collisions above")
-        sys.exit(1)
-    print("Fit check passed.")
+    files = {}
+    for path in sorted(output_dir.rglob("*")):
+        if path.is_file():
+            data = path.read_bytes()
+            files[path.relative_to(output_dir).as_posix()] = {
+                "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()
+            }
+    manifest = {
+        "validated": True,
+        "generator_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        "cadquery_version": getattr(cq, "__version__", None),
+        "components": sorted(comps),
+        "component_dimensions_mm": {name: [solid.val().BoundingBox().xlen, solid.val().BoundingBox().ylen, solid.val().BoundingBox().zlen] for name, solid in comps.items()},
+        "print_quantities": {"body": 1, "back": 1, "button_cap": 2, "fit_coupon": 1},
+        "files": files,
+    }
+    (output_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+
+def publish_revision(staging, destination):
+    """Publish a complete directory, retaining the prior revision for recovery."""
+    staging, destination = Path(staging), Path(destination)
+    if not (staging / "manifest.json").is_file():
+        raise RuntimeError("Missing validated output manifest")
+    manifest = json.loads((staging / "manifest.json").read_text())
+    if manifest.get("validated") is not True:
+        raise RuntimeError("Refusing to publish an unvalidated revision")
+    previous = None
+    if destination.exists():
+        previous = destination.with_name(destination.name + ".previous-" + uuid.uuid4().hex[:8])
+        os.replace(destination, previous)
+    try:
+        os.replace(staging, destination)
+    except Exception:
+        if previous is not None:
+            os.replace(previous, destination)
+        raise
+    return previous
+
+
+def main():
+    # Stage beside the output so directory renames stay on the same filesystem.
+    with tempfile.TemporaryDirectory(prefix=".case-staging-", dir=OUT_DIR.parent) as temporary:
+        staging = Path(temporary) / "revision"
+        build_validated_revision(staging)
+        previous = publish_revision(staging, OUT_DIR)
+    print(f"Fit check passed. Published validated files to {OUT_DIR}")
+    if previous is not None:
+        print(f"Previous files retained at {previous}")
 
 
 if __name__ == "__main__":

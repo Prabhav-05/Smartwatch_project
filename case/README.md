@@ -78,8 +78,8 @@ To change a size, edit the parameters at the top of `watch_case.py` and re-run.
 
 1. Fit both button caps from the inside. Push each switch's square tip into the socket on the back of its cap, then glue the switch in place: one in the 12 o'clock corner (top) and one in the 6 o'clock corner (bottom).
    - Keep glue off the cap so it can still move.
-   - Wire the top switch between D0 and GND.
-   - Wire the bottom switch between D10 and GND.
+   - Wire the top switch between D10 (GPIO10) and GND.
+   - Wire the bottom switch between D0 (GPIO2, deep-sleep wake) and GND.
 2. Stick the antenna on its edge along the inside of the 12 o'clock wall, from the back up to the bezel.
    - Don't fold or crease it: that can crack the trace and detune it.
    - Keep the cable end toward 9 o'clock (the XIAO side).
@@ -99,3 +99,14 @@ Every component size in `watch_case.py` is measured from the real parts.
 - **Coin motor:** 10 × 3 mm.
 - **Motor perfboard:** 16 × 11 mm. Lay the 2N2222 and the diode flat.
 - **Strap:** 22 mm.
+
+
+## Validated output revisions
+
+The generator now treats failed geometry operations as failed validation. It
+exports into a staging directory only after every collision/clearance check
+passes, writes `manifest.json` with source/output hashes, and publishes the
+complete revision. The previous `out/` is retained as `out.previous-<id>` for
+recovery. Failed checks/exports leave the current print files untouched.
+The source must be rebuilt and physically checked before printing; no existing
+CAD files were regenerated merely by installing this validation change.

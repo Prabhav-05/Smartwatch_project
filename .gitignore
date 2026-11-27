@@ -15,6 +15,14 @@ firmware/**/secrets.h
 firmware/.pio/
 firmware/test/test_protocol
 firmware/test/test_protocol.exe
+firmware/test/test_games
+firmware/test/test_stillness
+firmware/test/motion_replay
+firmware/test/test_oled_power
+firmware/test/test_transport
+firmware/test/test_ota
+firmware/test/test_agenda_brightness
+firmware/test/test_usb_recovery
 firmware/preview/obj/
 firmware/preview/out/
 firmware/preview/preview
@@ -29,3 +37,21 @@ tools/battery_test/*.log
 .freebuff/
 __pycache__/
 *.pyc
+
+# Local release and geometry staging
+mac/build/
+case/out.previous-*/
+case/.case-staging-*/
+diagnostics/
+
+# Local agent skills, IDE settings, and generated firmware dependencies
+/.agents/
+/.vscode/
+/skills-lock.json
+/firmware/managed_components/
+/firmware/sdkconfig.defaults
+/firmware/sdkconfig.xiao
+
+# Locally built macOS executables
+/mac/SmartWatchMac.app/
+/mac/SmartWatchMacApp

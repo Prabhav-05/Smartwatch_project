@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include "config.h"
 #include "protocol_parse.h"
+#include "agenda_store.h"
 
 // =============================================================================
 // phone_data.h — everything the phone pushes to the watch
@@ -37,6 +38,8 @@ extern char     navText[96];      // "Turn left onto MG Road"
 extern char     navEta[48];       // "12 min · 4 km · 10:42"
 extern uint8_t  navTurn;          // NavTurn, read from navText
 extern uint32_t navUpdatedMs;
+
+extern calendar::Store agendaStore;
 
 // ---- Calendar (AGENDA| / EVT|) ----------------------------------------------------
 struct AgendaEvent {

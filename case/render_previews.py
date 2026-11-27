@@ -11,11 +11,12 @@ Uses OpenSCAD to render the STLs in out/parts/ into out/renders/:
   section_btn.png  cut through the top button / MPU / motor (side view)
   section_btn2.png cut through the bottom button / XIAO / battery (side view)
 
-OpenSCAD path: $OPENSCAD, or the portable copy in smartwatch-tools.
+OpenSCAD path: $OPENSCAD, PATH, or the standard macOS application location.
 """
 
 import os
 import subprocess
+import shutil
 from pathlib import Path
 
 import watch_case as W
@@ -23,8 +24,10 @@ import watch_case as W
 HERE = Path(__file__).resolve().parent
 PARTS = HERE / "out" / "parts"
 RENDERS = HERE / "out" / "renders"
-OPENSCAD = os.environ.get(
-    "OPENSCAD", r"C:\Users\CHERRY\smartwatch-tools\openscad\openscad-2021.01\openscad.com")
+OPENSCAD = os.environ.get("OPENSCAD") or shutil.which("openscad") or (
+    "/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD"
+    if Path("/Applications/OpenSCAD.app/Contents/MacOS/OpenSCAD").exists() else None
+)
 
 COLORS = {
     "body": [0.80, 0.80, 0.84], "back": [0.35, 0.35, 0.40], "cap": [1.0, 0.5, 0.0], "cap2": [1.0, 0.5, 0.0],
@@ -62,6 +65,10 @@ def render(name, scad, camera, size=(1100, 850), projection="p"):
 
 
 def main():
+    if not OPENSCAD:
+        raise SystemExit("OpenSCAD not found. Install it on PATH or set OPENSCAD to its executable.")
+    if not (HERE / "out" / "manifest.json").is_file():
+        raise SystemExit("Generate a validated case revision with watch_case.py first.")
     # See-through assembly
     scad = imp("body", 0.25) + "".join(imp(c) for c in CASE[1:] + COMPONENTS)
     render("assembled", scad, "70,-90,75,0,0,12")

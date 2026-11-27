@@ -7,19 +7,22 @@
 // display.h — OLED setup, fonts, text helpers, auto-dim / AOD state machine
 // =============================================================================
 // The panel is a 128x96 GoldenMorning OLED on an SSD1327 controller. U8g2's
-// MIDAS 128x128 constructor initializes it correctly; drawing happens on U8g2's
+// MIDAS 128x128 constructor supplies the required scan mapping. Overriding
+// its multiplex count to 96 clips the image on this module. Drawing happens on U8g2's
 // canvas and gfx.cpp turns it into 4-bit grayscale. Keep all drawing within
 // y = 0–95 — rows below that don't exist on the glass.
 extern U8G2_SSD1327_MIDAS_128X128_F_HW_I2C u8g2;
 
 void displaySetup();
+bool displayHealthy();
+uint8_t displayCurrentContrast();
 
-// Re-apply OLED contrast from brightnessPct. Ignored while dimmed or in AOD,
-// so a settings sync never lights up a sleeping screen.
+// Recompute the current state's contrast without waking a sleeping screen.
 void applyBrightness();
 
 void displayClear();   // start a frame (clears the grayscale frame)
 void displayFlush();   // send changed rows to the panel
+uint32_t displayRenderCount(); // composition/flush attempts, including unchanged frames
 
 // --- Fonts -------------------------------------------------------------------
 void setFontDigitsXL();  // logisoso42 digits (stacked bold face)
@@ -49,11 +52,17 @@ void tickDisplayDim();
 void displayKeepAwake();  // stay bright (e.g. while a popup is open)
 void displaySleepSoon();  // skip the rest of the bright phase
 void displaySleepNow();   // straight to AOD / off (after a movement wake)
-// Screen flash in place of vibration: `pulses` inverted full-contrast blinks;
-// `repeat` keeps doing that every FLASH_REPEAT_MS until displayFlashStop()
+// Sparse border/contrast pulses in place of vibration, capped by quiet mode.
+// `repeat` pulses every FLASH_REPEAT_MS until displayFlashStop()
 // (a ringing call, a finished timer). Only while the screen is awake.
-void displayFlash(uint8_t pulses, bool repeat = false);
-void displayFlashStop();
+enum DisplayAlertOwner : uint8_t {
+  FLASH_NONE, FLASH_NOTIFICATION, FLASH_NAVIGATION, FLASH_MOVE, FLASH_TIMER, FLASH_CALL
+};
+void displayFlash(uint8_t pulses, bool repeat = false, DisplayAlertOwner owner = FLASH_NOTIFICATION);
+// An owner-specific stop cannot cancel another alert's pulse.
+void displayFlashStop(DisplayAlertOwner owner = FLASH_NONE);
+bool displayFlashActive();
+DisplayAlertOwner displayFlashOwner();
 void displayPowerOff();   // panel off before deep sleep
 bool isDisplayAsleep();  // AOD or off — a button press only wakes
 bool isDisplayDim();

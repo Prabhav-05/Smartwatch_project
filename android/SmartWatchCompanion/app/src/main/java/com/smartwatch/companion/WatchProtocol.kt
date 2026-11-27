@@ -49,6 +49,8 @@ object WatchProtocol {
         const val BATTERY = 100      // [100, pct]
         const val STEPS = 101        // [101, steps LE uint32]
         const val SYNC_REQUEST = 102 // watch wants fresh time + weather
+        const val AGENDA_WINDOW = 106
+        const val BRIGHTNESS = 105
         const val WATCHFACE = 103    // [103, style] changed on the watch
     }
 
@@ -96,9 +98,9 @@ object WatchProtocol {
         message(TAG_MEDIA, artist, title, if (playing) 1 else 0)
 
     /** CONFIG|lat|lon|timeoutMs|stepGoal|vib|bright|dnd|HH:MM|HH:MM|units|watchface|aod */
-    fun config(s: WatchSettings): String = message(
+    fun config(s: WatchSettings, managedBrightness: Boolean = false): String = message(
         TAG_CONFIG,
-        s.lat, s.lon, s.screenTimeoutMs, s.stepGoal, s.vibration, s.brightness,
+        s.lat, s.lon, s.screenTimeoutMs, s.stepGoal, s.vibration, if (managedBrightness) "" else s.brightness.toString(),
         if (s.dndEnabled) 1 else 0,
         String.format(Locale.US, "%02d:%02d", s.dndStartH, s.dndStartM),
         String.format(Locale.US, "%02d:%02d", s.dndEndH, s.dndEndM),
@@ -122,12 +124,86 @@ object WatchProtocol {
      * character (Telugu/Hindi letters are 3 bytes, emoji 4).
      */
     fun truncateUtf8(payload: String, maxBytes: Int = MAX_PAYLOAD_BYTES): String {
+        if (maxBytes <= 0) return ""
         val bytes = payload.toByteArray(Charsets.UTF_8)
         if (bytes.size <= maxBytes) return payload
         var end = maxBytes
         // Step back over continuation bytes (10xxxxxx) to a character boundary.
         while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
         return String(bytes, 0, end, Charsets.UTF_8)
+    }
+
+    /** Preserve structural fields; truncate only free text to the actual ATT budget. */
+    fun fitPayload(payload: String, maxBytes: Int): String? {
+        val limit = maxBytes.coerceAtMost(MAX_PAYLOAD_BYTES)
+        if (limit <= 0) return null
+        if (payload.toByteArray(Charsets.UTF_8).size <= limit) return payload
+        val fields = payload.split('|').toMutableList()
+        if (fields.firstOrNull() == "SEQ" && fields.size >= 3) {
+            val prefix = "SEQ|${fields[1]}|"
+            val inner = fitPayload(fields.drop(2).joinToString("|"), limit - prefix.toByteArray().size) ?: return null
+            return prefix + inner
+        }
+        val free = when (fields.firstOrNull()) {
+            TAG_MEDIA, TAG_NOTIF -> listOf(1, 2)
+            TAG_CALL -> if (fields.getOrNull(1) == "1") listOf(2, 3) else emptyList()
+            TAG_NAV -> if (fields.getOrNull(1) == "1") listOf(2, 3, 4) else emptyList()
+            TAG_EVENT -> listOf(5, 6)
+            "AITEM" -> listOf(9, 10)
+            TAG_WEATHER -> listOf(7, 8)
+            else -> emptyList()
+        }.filter { it < fields.size }
+        if (free.isEmpty()) return null
+        val fixed = fields.mapIndexed { i, value -> if (i in free) "" else value }.joinToString("|").toByteArray().size
+        var remaining = limit - fixed
+        if (remaining < 0) return null
+        for ((position, i) in free.withIndex()) {
+            // Reserve some space for each following text field. Unused budget is
+            // available to later fields; flags and numeric fields are untouched.
+            val allowance = if (position == free.lastIndex) remaining else remaining / (free.size - position)
+            fields[i] = truncateUtf8(fields[i], allowance)
+            remaining -= fields[i].toByteArray().size
+        }
+        return fields.joinToString("|")
+    }
+
+    fun stateKey(payload: String): String? {
+        val tag = payload.substringBefore('|')
+        return when (tag) {
+            TAG_CALL, TAG_CONFIG, TAG_TIME, TAG_MEDIA, TAG_BATTERY, TAG_CAMERA, TAG_PHONE,
+            TAG_NAV, TAG_WEATHER, TAG_AGENDA, "BRIGHT", "BGET" -> tag
+            TAG_EVENT -> "EVT:${payload.split('|').getOrNull(1)}"
+            else -> null
+        }
+    }
+
+    fun priority(payload: String): Int = when (payload.substringBefore('|')) {
+        TAG_CALL -> 100
+        TAG_CONFIG, TAG_TIME, TAG_STEPS_RESET -> 80
+        TAG_PHONE, TAG_CAMERA, TAG_NAV -> 60
+        TAG_AGENDA, TAG_EVENT, "ABEGIN", "AITEM", "AEND", "ASTATE" -> 40
+        "BRIGHT", "BGET" -> 85
+        TAG_NOTIF -> 0
+        else -> 20
+    }
+
+    fun needsReceipt(payload: String): Boolean = payload.substringBefore('|') in setOf(
+        TAG_CALL, TAG_CONFIG, TAG_TIME, TAG_STEPS_RESET, TAG_PHONE, TAG_CAMERA, TAG_NAV,
+        TAG_AGENDA, TAG_EVENT, TAG_REQUEST, "ABEGIN", "AITEM", "AEND", "ASTATE", "BRIGHT", "BGET"
+    )
+
+    data class DeviceInfo(val protocol: Int, val build: String, val capabilities: Int) {
+        val receipts: Boolean get() = capabilities and 1 != 0
+        val ownerBoundOta: Boolean get() = capabilities and 2 != 0
+        val healthy: Boolean get() = capabilities and 4 != 0
+        val agendaSnapshots: Boolean get() = capabilities and 16 != 0
+        val brightnessSync: Boolean get() = capabilities and 32 != 0
+        val authorizedOwner: Boolean get() = capabilities and 8 != 0
+    }
+    fun deviceInfo(text: String): DeviceInfo? {
+        val f = text.split('|')
+        if (f.size != 4 || f[0] != "INFO" || f[1] != "2" || !f[2].matches(Regex("[0-9a-fA-F]{8}"))) return null
+        return DeviceInfo(2, f[2].lowercase(Locale.US), f[3].toIntOrNull()?.takeIf { it >= 0 } ?: return null)
     }
 
     /** Little-endian uint32 from a notify payload starting at [offset]. */
@@ -155,5 +231,6 @@ data class WatchSettings(
     val dndEndM: Int,
     val unitsImperial: Boolean,
     val watchface: Int,
-    val aodMode: Int = WatchProtocol.Aod.SMART
+    val aodMode: Int = WatchProtocol.Aod.SMART,
+    val autoBrightness: Boolean = true
 )

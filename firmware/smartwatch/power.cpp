@@ -172,6 +172,7 @@ static void enterDeepSleep(bool night) {
   powerPrintStats();
 
   nvsPersistAll();        // steps; notifications/weather sit in RTC memory
+  timersPersist();
   bleShutdown();          // tell the phone now instead of after a 6 s timeout
   displayPowerOff();
   motorPrepareDeepSleep();
@@ -211,9 +212,8 @@ void powerTick() {
   }
 
   // USB serial needs the chip awake: while a computer is attached, right
-  // after boot, after a charger appeared, and in USB mode. On external power
-  // (charging) stay awake too: it costs the battery nothing, and a computer
-  // plugged in later can't enumerate a sleeping chip (it gives up for good).
+  // after boot, after a possible plug-in, and in USB mode. A wall charger
+  // doesn't need USB serial; a voltage trend cannot prove external power.
   // isPlugged() reads "gone" for a moment now and then (the core's SOF
   // watchdog). With the battery reading also saying "charging" that never
   // mattered; without it, one such glitch dropped the lock, the chip
@@ -230,7 +230,9 @@ void powerTick() {
     hostGoneLogged = false;
   }
   const bool host = !testing && hostSeen && now - hostSeenMs < USB_HOST_GONE_MS;
-  const bool window = !testing && ((int32_t)(usbAwakeUntilMs - now) > 0 || watchCharging);
+  // A rising LiPo voltage can also be recovery after an OLED/radio load. The
+  // charging estimate is for the UI; it must never hold an awake lock.
+  const bool window = !testing && (int32_t)(usbAwakeUntilMs - now) > 0;
   if (hostSeen && !host && !hostGoneLogged) {
     hostGoneLogged = true;
     Serial.printf("[Power] No USB frames for %lu s (unplugged, or the computer suspended the "
@@ -269,4 +271,7 @@ void powerPrintStats() {
                 (unsigned long)(st[2] / 1000), (unsigned long)(st[3] / 1000),
                 (unsigned long)loopWakes, batteryMillivolts(), lightSleep ? "on" : "off",
                 (unsigned long)deepSleepCount);
+  Serial.printf("[Power] renders %lu | locks motor=%d usb=%d ota=%d | charge estimate=%d (not a sleep lock)\n",
+                (unsigned long)displayRenderCount(), lockHeld[PWR_LOCK_MOTOR],
+                lockHeld[PWR_LOCK_USB], lockHeld[PWR_LOCK_OTA], watchCharging);
 }

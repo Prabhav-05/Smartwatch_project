@@ -1,0 +1,174 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+
+		/* Begin PBXBuildFile section */
+		0177FEFE31AF345CCC88C0E4 /* SmartWatchMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BEE84C657D5173F126AEFCF /* SmartWatchMacApp.swift */; };
+		9718C757DAC0AEE5EC058B25 /* WatchBLEManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 19AC0A2D30774A2F2B309C68 /* WatchBLEManager.swift */; };
+		E3DA77EA93A89D09976AC0D0 /* MediaMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66FE2301FEE199F834F54195 /* MediaMonitor.swift */; };
+		F22FA9076005420BACCF888A /* MediaRemote.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE8561C9DB756B74FF9991F0 /* MediaRemote.swift */; };
+		7C14242D611789B61019A098 /* Info.plist in Resources */ = {isa = PBXBuildFile; fileRef = CBC1A6187DDFEBB71FC440A0 /* Info.plist */; };
+		/* End PBXBuildFile section */
+
+		/* Begin PBXFileReference section */
+		3BEE84C657D5173F126AEFCF /* SmartWatchMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SmartWatchMacApp.swift; path = SmartWatchMac/SmartWatchMacApp.swift; sourceTree = SOURCE_ROOT; };
+		19AC0A2D30774A2F2B309C68 /* WatchBLEManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = WatchBLEManager.swift; path = SmartWatchMac/WatchBLEManager.swift; sourceTree = SOURCE_ROOT; };
+		66FE2301FEE199F834F54195 /* MediaMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = MediaMonitor.swift; path = SmartWatchMac/MediaMonitor.swift; sourceTree = SOURCE_ROOT; };
+		DE8561C9DB756B74FF9991F0 /* MediaRemote.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = MediaRemote.swift; path = SmartWatchMac/MediaRemote.swift; sourceTree = SOURCE_ROOT; };
+		CBC1A6187DDFEBB71FC440A0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = SmartWatchMac/Info.plist; sourceTree = SOURCE_ROOT; };
+		AA00000C000000000000CAFE /* SmartWatchMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SmartWatchMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		/* End PBXFileReference section */
+
+		/* Begin PBXFrameworksBuildPhase section */
+		AA000005000000000000CAFE /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		/* End PBXFrameworksBuildPhase section */
+
+		/* Begin PBXGroup section */
+		AA00000B000000000000CAFE /* SmartWatchMac */ = {
+			isa = PBXGroup;
+			children = (
+				3BEE84C657D5173F126AEFCF /* SmartWatchMacApp.swift */,
+				19AC0A2D30774A2F2B309C68 /* WatchBLEManager.swift */,
+				66FE2301FEE199F834F54195 /* MediaMonitor.swift */,
+				DE8561C9DB756B74FF9991F0 /* MediaRemote.swift */,
+				CBC1A6187DDFEBB71FC440A0 /* Info.plist */,
+				AA00000C000000000000CAFE /* SmartWatchMac.app */,
+			);
+			name = SmartWatchMac;
+			sourceTree = "<group>";
+		};
+		/* End PBXGroup section */
+
+		/* Begin PBXNativeTarget section */
+		AA00000A000000000000CAFE /* SmartWatchMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = AA000009000000000000CAFE;
+			buildPhases = (
+				AA000003000000000000CAFE /* Sources */,
+				AA000004000000000000CAFE /* Resources */,
+				AA000005000000000000CAFE /* Frameworks */,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = SmartWatchMac;
+			productName = SmartWatchMac;
+			productReference = AA00000C000000000000CAFE;
+			productType = "com.apple.product-type.application";
+		};
+		/* End PBXNativeTarget section */
+
+		/* Begin PBXProject section */
+		AA000001000000000000CAFE /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1500;
+				LastUpgradeCheck = 1500;
+			};
+			buildConfigurationList = AA000008000000000000CAFE;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base);
+			mainGroup = AA00000B000000000000CAFE;
+			productRefGroup = AA00000B000000000000CAFE;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (AA00000A000000000000CAFE);
+		};
+		/* End PBXProject section */
+
+		/* Begin PBXResourcesBuildPhase section */
+		AA000004000000000000CAFE /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7C14242D611789B61019A098 /* Info.plist in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		/* End PBXResourcesBuildPhase section */
+
+		/* Begin PBXSourcesBuildPhase section */
+		AA000003000000000000CAFE /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0177FEFE31AF345CCC88C0E4 /* SmartWatchMacApp.swift in Sources */,
+				9718C757DAC0AEE5EC058B25 /* WatchBLEManager.swift in Sources */,
+				E3DA77EA93A89D09976AC0D0 /* MediaMonitor.swift in Sources */,
+				F22FA9076005420BACCF888A /* MediaRemote.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		/* End PBXSourcesBuildPhase section */
+
+		/* Begin XCBuildConfiguration section */
+		AA000006000000000000CAFE /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_ENTITLEMENTS = SmartWatchMac/SmartWatchMac.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = ;
+				INFOPLIST_FILE = SmartWatchMac/Info.plist;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.prabhav.SmartWatchMac;
+				PRODUCT_NAME = $(TARGET_NAME);
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = -Onone;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		AA000007000000000000CAFE /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CODE_SIGN_ENTITLEMENTS = SmartWatchMac/SmartWatchMac.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				DEBUG_INFORMATION_FORMAT = dwarf-with-dsym;
+				DEVELOPMENT_TEAM = ;
+				INFOPLIST_FILE = SmartWatchMac/Info.plist;
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.prabhav.SmartWatchMac;
+				PRODUCT_NAME = $(TARGET_NAME);
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = -Owholemodule;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		/* End XCBuildConfiguration section */
+
+		/* Begin XCConfigurationList section */
+		AA000008000000000000CAFE /* Build configuration list for PBXProject */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AA000006000000000000CAFE, AA000007000000000000CAFE);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		AA000009000000000000CAFE /* Build configuration list for PBXNativeTarget */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (AA000006000000000000CAFE, AA000007000000000000CAFE);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		/* End XCConfigurationList section */
+	};
+	rootObject = AA000001000000000000CAFE;
+}

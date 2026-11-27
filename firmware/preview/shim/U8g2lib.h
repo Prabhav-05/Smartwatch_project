@@ -6,6 +6,8 @@
 #ifndef U8X8_PIN_NONE
 #define U8X8_PIN_NONE 255
 #endif
+extern uint8_t g_displayContrast;
+extern uint32_t g_displayCommandMs;
 class U8G2_SSD1327_MIDAS_128X128_F_HW_I2C {
  public:
   U8G2_SSD1327_MIDAS_128X128_F_HW_I2C(const u8g2_cb_t *rot, uint8_t) {
@@ -16,8 +18,8 @@ class U8G2_SSD1327_MIDAS_128X128_F_HW_I2C {
   void setBusClock(uint32_t) {}
   void enableUTF8Print() {}
   void sendBuffer() {}
-  void setContrast(uint8_t) {}
-  void setPowerSave(uint8_t) {}
+  void setContrast(uint8_t value) { g_displayContrast = value; g_fakeMillis += g_displayCommandMs; }
+  void setPowerSave(uint8_t) { g_fakeMillis += g_displayCommandMs; }
   void clearBuffer() { u8g2_ClearBuffer(&u8g2); }
   uint8_t *getBufferPtr() { return u8g2_GetBufferPtr(&u8g2); }
   uint8_t getBufferTileWidth() { return u8g2_GetBufferTileWidth(&u8g2); }

@@ -1,5 +1,7 @@
 #include "screen.h"
 #include "ble_notify.h"
+#include "brightness.h"
+#include "battery.h"
 #include "clock.h"
 #include "config.h"
 #include "display.h"
@@ -13,6 +15,7 @@
 #include "protocol_parse.h"
 #include "timers.h"
 #include "ota.h"
+#include "games.h"
 
 #include <Arduino.h>
 
@@ -41,12 +44,33 @@ static char     alertTitle[24] = {0};
 static char     alertSub[32] = {0};
 static uint32_t alertStartMs = 0;
 static uint32_t lastFastMs = 0;       // stopwatch tenths / timer seconds redraw
+struct PendingAlert { bool pending = false; char title[24] = {}; char sub[32] = {}; };
+static PendingAlert pendingAlerts[2];
+static bool pendingNotification = false;
+static uint32_t lastAlertSecond = UINT32_MAX;
+static void queueAlert(AlertKind kind, const char *title, const char *sub) {
+  PendingAlert &pending = pendingAlerts[kind == ALERT_TIMER ? 0 : 1];
+  pending.pending = true;
+  snprintf(pending.title, sizeof(pending.title), "%s", title ? title : "");
+  snprintf(pending.sub, sizeof(pending.sub), "%s", sub ? sub : "");
+}
+
 static bool     callShown = false;    // call overlay up (a press hides it, the call goes on)
 static uint32_t callDeclineMs = 0;    // decline sent, waiting for CALL|0
 
 static char     toastText[40] = {0};
 static uint32_t toastUntilMs = 0;
 
+static bool agendaBrowsing = false;
+static uint8_t agendaDay = 0;
+static uint16_t agendaCursor[2] = {65535, 65535};
+static uint32_t agendaSelected[2] = {}, agendaSelectedStart[2] = {}, agendaVersion[2] = {};
+static bool agendaRelocating[2] = {};
+static uint32_t agendaRequestMs = 0;
+static uint8_t agendaRequestedDay = 255;
+static uint16_t agendaRequestedCursor = 0;
+static uint32_t alertsEnteredMs = 0;
+static bool alertsAwaitingRead = false;
 static uint8_t  alertsIndex = 0;
 static uint32_t syncRequestMs = 0;    // weather refresh asked, waiting for WX|
 static uint32_t stepsResetArmMs = 0;  // first hold on the steps page
@@ -829,12 +853,22 @@ static void renderSteps(const DateTime &now) {
 
 static void renderMusic(const DateTime &now) {
   drawHeader("Music", now);
+
+  // Show which sources are connected as a small status line.
+  const bool haPhone = bleConnected();
+  const bool hasMac  = bleConnectedMac();
   if (!mediaKnown || !mediaTitle[0]) {
     gfxLayer(GRAY_DIM, [&] { iconNote(64, 42, 26); });
     gfxLayer(GRAY_MID, [&] {
       setFontBold();
-      drawCentered(76, bleConnected() ? "Nothing playing" : "Phone not connected");
+      const char *msg;
+      if (haPhone || hasMac) msg = "Nothing playing";
+      else                   msg = "No source connected";
+      drawCentered(76, msg);
     });
+    if (hasMac && !haPhone) {
+      gfxLayer(GRAY_DIM, [&] { setFontTiny(); drawCentered(86, "Mac connected (HID)"); });
+    }
     drawPageDots();
     return;
   }
@@ -863,6 +897,10 @@ static void renderMusic(const DateTime &now) {
       u8g2.drawStr(x + 7, 85, "hold");
     }
   });
+  // Small source indicator: phone + Mac icons when both connected.
+  if (hasMac) {
+    gfxLayer(GRAY_DIM, [&] { setFontTiny(); u8g2.drawStr(2, 76, haPhone ? "ph+mac" : "mac"); });
+  }
   drawPageDots();
 }
 
@@ -873,7 +911,7 @@ static void fmtHm(uint32_t localEpoch, char *out, size_t n) {
   snprintf(out, n, "%02d:%02d", d.hour(), d.minute());
 }
 
-static void renderAgenda(const DateTime &now) {
+static void renderLegacyAgenda(const DateTime &now) {
   drawHeader("Agenda", now);
   const uint32_t nowS = clockEpochNow();
   const AgendaEvent *shown[2];
@@ -929,6 +967,131 @@ static void renderAgenda(const DateTime &now) {
       });
     }
   }
+  drawPageDots();
+}
+
+static bool agendaHasCursor(uint8_t day) {
+  const auto &w = agendaStore.days[day];
+  return w.known && agendaCursor[day] >= w.offset && agendaCursor[day] < (uint32_t)w.offset + w.count;
+}
+static constexpr uint32_t AGENDA_RETRY_MS = 15000;
+static void requestAgenda(bool force = false) {
+  const uint16_t cursor = agendaBrowsing ? agendaCursor[agendaDay] : 65535;
+  if (!bleConnected()) return;
+  if (!force && agendaRequestedDay == agendaDay && agendaRequestedCursor == cursor && millis() - agendaRequestMs < AGENDA_RETRY_MS) return;
+  agendaRequestedDay = agendaDay; agendaRequestedCursor = cursor; agendaRequestMs = millis();
+  bleRequestAgenda(agendaDay, cursor, agendaBrowsing ? agendaSelected[agendaDay] : 0, agendaBrowsing ? agendaSelectedStart[agendaDay] : 0);
+}
+static void agendaSelect() {
+  agendaRelocating[agendaDay] = false;
+  if (agendaHasCursor(agendaDay)) {
+    const auto &w = agendaStore.days[agendaDay];
+    const auto &e = w.events[agendaCursor[agendaDay] - w.offset];
+    agendaSelected[agendaDay] = e.identity; agendaSelectedStart[agendaDay] = e.start;
+    bleRequestAgenda(agendaDay, agendaCursor[agendaDay], e.identity, e.start, false);
+  } else { agendaSelected[agendaDay] = agendaSelectedStart[agendaDay] = 0; requestAgenda(true); }
+}
+static void renderAgenda(const DateTime &now) {
+  if (!agendaBrowsing) agendaDay = 0;
+  const uint8_t day = agendaDay;
+  const auto &w = agendaStore.days[day];
+  if (!agendaBrowsing && !w.known && !w.status && agendaKnown) { renderLegacyAgenda(now); return; }
+  const uint32_t today = clockEpochNow() / 86400 * 86400;
+  const bool current = w.known && w.date == today + day * 86400;
+  const uint32_t nowUtc = clockEpochNow() - w.utcOffset;
+  if (w.known && w.total && agendaVersion[day] != w.version) {
+    bool found = false;
+    for (int i = 0; i < w.count; ++i) if (w.events[i].identity == agendaSelected[day] && w.events[i].start == agendaSelectedStart[day]) {
+      agendaCursor[day] = w.offset + i; found = true; break;
+    }
+    if (!found && agendaSelected[day] && agendaBrowsing) {
+      if (!agendaRelocating[day] && bleConnected()) {
+        agendaRelocating[day] = true;
+        bleRequestAgenda(day, agendaCursor[day], agendaSelected[day], agendaSelectedStart[day]);
+      } else { agendaRelocating[day] = false; agendaSelected[day] = agendaSelectedStart[day] = 0; }
+    } else agendaRelocating[day] = false;
+    if (!found && agendaCursor[day] == 65535) {
+      agendaCursor[day] = w.offset;
+      for (int i = 0; i < w.count; ++i) if (!w.events[i].allDay && w.events[i].end > nowUtc) { agendaCursor[day] = w.offset + i; break; }
+    }
+    if (agendaCursor[day] >= w.total) agendaCursor[day] = w.total - 1;
+    agendaVersion[day] = w.version;
+  }
+  char text[48];
+  snprintf(text, sizeof(text), "%s", day ? "Tomorrow" : "Today");
+  drawHeader(agendaBrowsing ? text : "Agenda", now);
+  if (!w.known || !w.total) {
+    const char *msg = w.status == 1 ? "Calendar access needed" : w.status == 2 ? "Calendar sync failed" :
+      !w.known ? (bleConnected() ? "Waiting for phone..." : "Connect phone to sync") : "No events this day";
+    gfxLayer(GRAY_MID, [&] {
+      setFontBold(); drawCentered(43, msg);
+      setFontTiny();
+      if (w.known) {
+        snprintf(text, sizeof(text), "%s %02d/%02d", current ? (day ? "Tomorrow" : "Today") : "Cached", DateTime(w.date).day(), DateTime(w.date).month());
+        drawCentered(65, text);
+      } else drawCentered(65, day ? "Tomorrow" : "Today");
+      drawCentered(85, agendaBrowsing ? "Hold top:change day" : "Hold top:browse");
+    });
+    if (!w.known && !w.status) requestAgenda();
+    if (!agendaBrowsing) drawPageDots();
+    return;
+  }
+  if (!agendaBrowsing) {
+    gfxLayer(GRAY_MID, [&] {
+      setFontTiny(); snprintf(text, sizeof(text), "%u events / %u all-day", w.total, w.allDayTotal);
+      if (!current) snprintf(text, sizeof(text), "Cached %02d/%02d: %u events", DateTime(w.date).day(), DateTime(w.date).month(), w.total);
+      fitText(text, sizeof(text), 124); u8g2.drawUTF8(2, 24, text);
+    });
+    int shown = 0;
+    for (int i = 0; i < w.count && shown < 2; ++i) {
+      const auto &e = w.events[i]; if (e.allDay || e.end <= nowUtc) continue;
+      char time[6], title[48]; fmtHm(e.start + e.startOffset, time, sizeof(time)); snprintf(title, sizeof(title), "%s", e.title);
+      int y = 40 + shown++ * 22;
+      gfxLayer(GRAY_MID, [&] { setFontTiny(); u8g2.drawStr(2, y, e.start <= nowUtc ? "Now" : time); });
+      gfxLayer(GRAY_HI, [&] { setFontBold(); fitText(title, sizeof(title), 95); u8g2.drawUTF8(32, y, title); });
+    }
+    if (!shown) gfxLayer(GRAY_MID, [&] { setFontTiny(); drawCentered(48, "No timed events left"); });
+    gfxLayer(GRAY_MID, [&] {
+      setFontTiny();
+      drawCentered(83, w.status ? "Sync failed - cached" : !bleConnected() ? "Offline - cached" : "Hold top:browse full day");
+    });
+    drawPageDots(); return;
+  }
+  if (agendaRelocating[day] || !agendaHasCursor(day)) {
+    gfxLayer(GRAY_MID, [&] { setFontBold(); drawCentered(45, bleConnected() ? "Loading events..." : "More events need phone"); });
+    requestAgenda(); return;
+  }
+  const auto &e = w.events[agendaCursor[day] - w.offset];
+  agendaSelected[day] = e.identity; agendaSelectedStart[day] = e.start;
+  gfxLayer(GRAY_MID, [&] {
+    setFontTiny(); char a[6], b[6]; fmtHm(e.start + e.startOffset, a, sizeof(a)); fmtHm(e.end + e.endOffset, b, sizeof(b));
+    snprintf(text, sizeof(text), "%s", e.allDay ? "All day" : "");
+    if (!e.allDay) snprintf(text, sizeof(text), "%s-%s %s", a, b, e.end <= nowUtc ? "finished" : e.start <= nowUtc ? "now" : "");
+    u8g2.drawStr(2, 25, text);
+
+  });
+  gfxLayer(GRAY_HI, [&] { setFontBold(); drawWrapped(2, 39, 124, 12, e.title, 2); });
+  gfxLayer(GRAY_MID, [&] {
+    setFontTiny(); char place[32]; snprintf(place, sizeof(place), "%s", e.place); fitText(place, sizeof(place), 124); u8g2.drawUTF8(2, 65, place);
+    snprintf(text, sizeof(text), "%02d/%02d %s %lum", DateTime(w.date).day(), DateTime(w.date).month(),
+      w.status ? "failed/cache" : !bleConnected() ? "offline" : "updated",
+      (unsigned long)(clockEpochNow() >= w.receivedAt ? (clockEpochNow() - w.receivedAt) / 60 : 0)); drawCentered(77, text);
+    snprintf(text, sizeof(text), "Event %u of %u", agendaCursor[day] + 1, w.total); drawCentered(85, text);
+    drawCentered(94, "Hold top:day btm:back");
+  });
+}
+static void renderBrightness(const DateTime &now) {
+  drawHeader("Brightness", now);
+  char value[12]; snprintf(value, sizeof(value), "%u%%", brightnessPct);
+  gfxLayer(GRAY_HI, [&] { setFontBig(); drawCentered(43, value); });
+  gfxLayer(GRAY_DIM, [&] { u8g2.drawFrame(14, 51, 100, 7); });
+  gfxLayer(GRAY_HI, [&] { if (brightnessPct) u8g2.drawBox(15, 52, brightnessPct * 98 / 100, 5); });
+  gfxLayer(GRAY_MID, [&] {
+    setFontTiny(); char label[32];
+    snprintf(label, sizeof(label), "%s - %u%%", brightnessPeriodName(), brightnessEffectivePercent());
+    drawCentered(72, label);
+    drawCentered(83, batterySaverActive() ? "Battery saver cap" : clockInDndWindow() ? "Night brightness cap" : "Hold top:+5 bottom:-5");
+  });
   drawPageDots();
 }
 
@@ -1050,12 +1213,20 @@ static void renderAlert() {
   else                          gfxLayer(GRAY_HI, [&] { iconFootprints(64, 24, 26); });
   gfxLayer(GRAY_HI, [&] { setFontBig(); drawCentered(60, alertTitle); });
   gfxLayer(GRAY_MID, [&] { setFontBody(); drawCentered(74, alertSub); });
-  gfxLayer(GRAY_MID, [&] { setFontTiny(); drawCentered(88, "press to close"); });
+  gfxLayer(GRAY_MID, [&] {
+    setFontTiny();
+    if (alertKind == ALERT_MOVE) {
+      const uint32_t elapsed = millis() - alertStartMs;
+      const uint32_t left = elapsed >= MOVE_ALERT_TIMEOUT_MS ? 0 : MOVE_ALERT_TIMEOUT_MS - elapsed;
+      char hint[28]; snprintf(hint, sizeof(hint), "closes in %lus / press", (unsigned long)((left + 999) / 1000));
+      drawCentered(88, hint);
+    } else drawCentered(88, "press to close");
+  });
 }
 
 static void dismissAlert() {
   alertShown = false;
-  displayFlashStop();
+  displayFlashStop(alertKind == ALERT_TIMER ? FLASH_TIMER : FLASH_MOVE);
   dirty = true;
 }
 
@@ -1119,25 +1290,34 @@ static void renderToast() {
 // Public API
 // =============================================================================
 
-void markScreenDirty() { dirty = true; }
+static bool aodRefresh = true;
+void markScreenDirty(bool refreshAod) { dirty = true; aodRefresh |= refreshAod; }
 bool isScreenDirty() { return dirty; }
 
 void renderCurrentScreen() {
   if (isDisplayOff()) return;
 
   if (isDisplayAOD()) {
-    // Redraw when the minute changes (or something marked us dirty), then
-    // sleep until the next minute starts.
+    // Steps and background phone state must not turn AOD into a live display.
+    // Media is event-driven: compare with the last rendered state so a track
+    // change, pause or disconnect updates immediately, but duplicate packets
+    // don't cause extra composition or panel traffic.
+    // Consume ordinary dirty requests here to avoid a zero-delay loop, and
+    // compose the newest state on the next minute or an explicit refresh.
     static int aodMinute = -1;
+    static bool aodMediaPlaying = false;
+    static char aodMediaTitle[sizeof(mediaTitle)] = {};
     DateTime t = clockNow();
     int m = t.hour() * 60 + t.minute();
-    if (m != aodMinute) {
-      aodMinute = m;
-      dirty = true;
-    }
+    const bool mediaChanged = mediaIsPlaying != aodMediaPlaying || strcmp(mediaTitle, aodMediaTitle) != 0;
+    const bool redraw = m != aodMinute || aodRefresh || mediaChanged;
     powerWakeWithin(clockMsToNextMinute());
-    if (!dirty) return;
     dirty = false;
+    if (!redraw) return;
+    aodMinute = m;
+    aodRefresh = false;
+    aodMediaPlaying = mediaIsPlaying;
+    memcpy(aodMediaTitle, mediaTitle, sizeof(aodMediaTitle));
     DateTime now = clockNow();
     displayClear();
     renderAOD(now);
@@ -1163,6 +1343,7 @@ void renderCurrentScreen() {
       case PAGE_CLOCK:   renderClock(now);   break;
       case PAGE_ALERTS:  renderAlerts(now);  break;
       case PAGE_AGENDA:  renderAgenda(now);  break;
+      case PAGE_BRIGHTNESS: renderBrightness(now); break;
       case PAGE_TIMER:   renderTimer(now);   break;
       case PAGE_STOPWATCH: renderStopwatch(now); break;
       case PAGE_WEATHER: renderWeather(now); break;
@@ -1170,6 +1351,7 @@ void renderCurrentScreen() {
       case PAGE_MUSIC:   renderMusic(now);   break;
       case PAGE_CAMERA:  renderCamera(now);  break;
       case PAGE_FIND:    renderFind(now);    break;
+      case PAGE_GAMES:   gamesRender(); if (!gamesIsOpen()) drawPageDots(); break;
       default:           renderClock(now);   break;
     }
   }
@@ -1189,16 +1371,43 @@ static bool clockShowsSeconds() {
 }
 
 void screenTick() {
+  if (!callShown && !alertShown && !otaActive()) {
+    if (pendingAlerts[0].pending || pendingAlerts[1].pending) {
+      const int next = pendingAlerts[0].pending ? 0 : 1;
+      PendingAlert pending = pendingAlerts[next]; pendingAlerts[next].pending = false;
+      screenShowAlert(next == 0 ? ALERT_TIMER : ALERT_MOVE, pending.title, pending.sub);
+    } else if (pendingNotification) {
+      pendingNotification = false; screenShowNotification();
+    }
+  }
+  // Showing a pending overlay can issue I2C commands before recording its
+  // start time. Sample after dispatch so its age cannot underflow.
   const uint32_t now = millis();
+  if (currentPage == PAGE_GAMES) {
+    if (callShown || alertShown || popupActive || otaActive()) gamesPause();
+    else if (!isDisplayAsleep()) gamesTick();
+  }
   if (callActive && now - callStartMs >= CALL_TIMEOUT_MS) {  // CALL|0 never came
     callActive = false;
     screenEndCall();
   }
-  if (alertShown && now - alertStartMs >= ALERT_TIMEOUT_MS) dismissAlert();
+  if (alertShown) {
+    const uint32_t timeout = alertKind == ALERT_MOVE ? MOVE_ALERT_TIMEOUT_MS : ALERT_TIMEOUT_MS;
+    if (now - alertStartMs >= timeout) dismissAlert();
+    else {
+      powerWakeWithin(timeout - (now - alertStartMs));
+      if (alertKind == ALERT_MOVE) {
+        const uint32_t left = (timeout - (now - alertStartMs) + 999) / 1000;
+        if (left != lastAlertSecond) { lastAlertSecond = left; dirty = true; }
+        powerWakeWithin(1000 - (now - alertStartMs) % 1000);
+      }
+    }
+  }
   if (navActive && now - navUpdatedMs >= NAV_STALE_MS) {  // Maps went quiet
     navActive = false;
     dirty = true;
   }
+  brightnessTick(currentPage == PAGE_BRIGHTNESS && !callShown && !alertShown && !popupActive && !otaActive() && !isDisplayAsleep());
   if (isDisplayAsleep()) return;  // AOD refreshes itself once a minute
 
   if (alertShown) displayKeepAwake();
@@ -1213,6 +1422,20 @@ void screenTick() {
 
   // Stopwatch tenths / timer seconds while their page is up.
   const bool overlay = callShown || alertShown || popupActive;
+  if (alertsAwaitingRead && !overlay && !otaActive() && currentPage == PAGE_ALERTS) {
+    const uint32_t dwell = DOUBLE_PRESS_MS + 1;
+    if (now - alertsEnteredMs >= dwell) {
+      notifMarkAllRead();
+      alertsAwaitingRead = false;
+    } else powerWakeWithin(msLeft(now, alertsEnteredMs, dwell));
+  }
+  if (!overlay && currentPage == PAGE_AGENDA && bleConnected()) {
+    const auto &w = agendaStore.days[agendaDay];
+    if ((!w.known && !w.status) || (agendaBrowsing && (agendaRelocating[agendaDay] || !agendaHasCursor(agendaDay)) && w.total)) {
+      if (now - agendaRequestMs >= AGENDA_RETRY_MS) dirty = true;
+      powerWakeWithin(msLeft(now, agendaRequestMs, AGENDA_RETRY_MS));
+    }
+  }
   if (!overlay && currentPage == PAGE_STOPWATCH && stopwatchRunning()) {
     if (now - lastFastMs >= 100) {
       lastFastMs = now;
@@ -1239,6 +1462,7 @@ void screenTick() {
     bool shaken = motionCheckForShake();
     if (now - popupStartMs >= NOTIFICATION_TIMEOUT_MS || shaken) {
       popupActive = false;
+      displayFlashStop(FLASH_NOTIFICATION);
       if (shaken) notifMarkAllRead();
       dirty = true;
       displaySleepSoon();  // read and left alone: no extra bright clock time
@@ -1328,14 +1552,20 @@ void screenTick() {
 }
 
 static void gotoPage(Page p) {
+  brightnessStopHold();
   dirty = true;
   if (p == currentPage) return;
+  if (currentPage == PAGE_GAMES) gamesClose();
+  if (currentPage == PAGE_AGENDA) agendaBrowsing = false;
+  alertsAwaitingRead = false;
   currentPage = p;
+  if (p == PAGE_AGENDA) { agendaDay = 0; requestAgenda(true); }
   stepsResetArmMs = 0;
   camPageEnteredMs = 0;
   if (p == PAGE_ALERTS) {
     alertsIndex = 0;
-    notifMarkAllRead();
+    alertsEnteredMs = millis();
+    alertsAwaitingRead = true;
   } else if (p == PAGE_MUSIC) {
     titleScrollX = artistScrollX = 0;
     titleW = artistW = 0;
@@ -1349,6 +1579,9 @@ static void actionTick() { motorVibrateDuration(60); }
 
 static void pageAction() {
   switch (currentPage) {
+    case PAGE_GAMES:
+      gamesOpen();
+      break;
     case PAGE_CLOCK:
       watchfaceStyle = (uint8_t)((watchfaceStyle + 1) % WATCHFACE_COUNT);
       nvsPersistAll();
@@ -1383,7 +1616,7 @@ static void pageAction() {
       break;
 
     case PAGE_MUSIC:
-      if (!bleConnected()) { screenToast("Phone not connected"); break; }
+      if (!bleConnectedAny()) { screenToast("No source connected"); break; }
       bleSendCommand(CMD_PLAY_PAUSE);
       mediaIsPlaying = !mediaIsPlaying;  // optimistic; the phone confirms
       actionTick();
@@ -1398,10 +1631,11 @@ static void pageAction() {
       break;
 
     case PAGE_AGENDA:
-      if (!bleConnected()) { screenToast("Phone not connected"); break; }
-      bleSendCommand(CMD_SYNC_REQUEST);  // the phone resends weather and the agenda
-      screenToast("Updating...");
-      actionTick();
+      agendaBrowsing = true; agendaDay = 0;
+      requestAgenda(true); dirty = true;
+      break;
+    case PAGE_BRIGHTNESS:
+      brightnessStartHold(5);
       break;
 
     case PAGE_TIMER:
@@ -1435,16 +1669,20 @@ static void pageAction() {
 }
 
 void handleButtonPress(ButtonEvent event) {
-  if (event == BUTTON_NONE) return;
+  if (event == BUTTON_NONE || otaActive()) return;
+  brightnessStopHold();
   const bool wasAsleep = isDisplayAsleep();
   wakeDisplay();
-  motionLearnViewPose();  // a press means someone is looking at the screen
+  motionResetIdleTime();
+  if (currentPage != PAGE_GAMES || !gamesIsOpen()) motionLearnViewPose();
   static const char *const names[] = {"", "top press", "top hold", "bottom press", "bottom hold",
                                       "both hold", "top double"};
   Serial.printf("[BTN] %s on page %d%s\n", names[event], (int)currentPage,
                 wasAsleep ? " (wake only)" : "");
   if (event == BUTTON_BOTH_HOLD) {  // works even from sleep: it's for flashing
+    gamesPause();
     powerStartUsbMode();
+    bleOpenPairingWindow();
     screenToast("USB mode: 10 min");
     return;
   }
@@ -1457,7 +1695,7 @@ void handleButtonPress(ButtonEvent event) {
       screenToast("Declining...");
     }
     callShown = false;
-    displayFlashStop();
+    displayFlashStop(FLASH_CALL);
     dirty = true;
     if (event != BUTTON_TOP_DOUBLE) return;
   }
@@ -1469,11 +1707,25 @@ void handleButtonPress(ButtonEvent event) {
 
   if (popupActive && event != BUTTON_TOP_DOUBLE) {
     popupActive = false;
+    displayFlashStop(FLASH_NOTIFICATION);
     notifMarkAllRead();
     dirty = true;
     return;
   }
 
+  if (currentPage == PAGE_GAMES && gamesIsOpen()) {
+    gamesHandleButton(event);
+    return;
+  }
+
+  if (currentPage == PAGE_AGENDA && agendaBrowsing && event != BUTTON_TOP_DOUBLE) {
+    auto &w = agendaStore.days[agendaDay];
+    if (event == BUTTON_TOP_PRESS && w.total && agendaCursor[agendaDay] + 1 < w.total) { ++agendaCursor[agendaDay]; agendaSelect(); }
+    else if (event == BUTTON_BOTTOM_PRESS && w.total && agendaCursor[agendaDay]) { --agendaCursor[agendaDay]; agendaSelect(); }
+    else if (event == BUTTON_TOP_HOLD) { agendaDay ^= 1; requestAgenda(true); }
+    else if (event == BUTTON_BOTTOM_HOLD) { agendaBrowsing = false; agendaDay = 0; requestAgenda(true); }
+    dirty = true; return;
+  }
   switch (event) {
     case BUTTON_TOP_PRESS:
       gotoPage((Page)((currentPage + 1) % PAGE_COUNT));
@@ -1489,7 +1741,8 @@ void handleButtonPress(ButtonEvent event) {
       pageAction();
       break;
     case BUTTON_BOTTOM_HOLD:
-      if (currentPage == PAGE_TIMER) {
+      if (currentPage == PAGE_BRIGHTNESS) { brightnessStartHold(-5); }
+      else if (currentPage == PAGE_TIMER) {
         if (timerState() == TIMER_IDLE) timerNextPreset();
         else                            timerCancel();
         actionTick();
@@ -1499,11 +1752,11 @@ void handleButtonPress(ButtonEvent event) {
         else                    stopwatchReset();
         dirty = true;
       } else if (currentPage == PAGE_MUSIC) {
-        if (bleConnected()) {
+        if (bleConnectedAny()) {
           bleSendCommand(CMD_NEXT_TRACK);
           actionTick();
         } else {
-          screenToast("Phone not connected");
+          screenToast("No source connected");
         }
         dirty = true;
       } else {
@@ -1516,34 +1769,49 @@ void handleButtonPress(ButtonEvent event) {
 }
 
 void screenShowCall() {
+  brightnessStopHold();
+  gamesPause();
+  if (alertShown) {
+    queueAlert(alertKind, alertTitle, alertSub);
+    displayFlashStop(alertKind == ALERT_TIMER ? FLASH_TIMER : FLASH_MOVE);
+    alertShown = false;
+  }
+  if (popupActive) { pendingNotification = true; popupActive = false; }
   wakeDisplay();
   motionCancelWristDown();
   callShown = true;
   callDeclineMs = 0;
-  displayFlash(2, true);  // keeps blinking while it rings
+  displayFlash(2, true, FLASH_CALL);
   dirty = true;
 }
 
 void screenEndCall() {
-  if (callShown) {
-    displayFlashStop();
-    displaySleepSoon();  // answered or over: no extra bright time
-  }
+  displayFlashStop(FLASH_CALL);
+  motorStop();
+  if (callShown && !pendingAlerts[0].pending && !pendingAlerts[1].pending && !pendingNotification) displaySleepSoon();
   callShown = false;
   callDeclineMs = 0;
   dirty = true;
 }
 
 void screenShowAlert(AlertKind kind, const char *title, const char *sub) {
+  brightnessStopHold();
+  gamesPause();
+  if (callShown || otaActive() || (alertShown && alertKind == ALERT_TIMER && kind == ALERT_MOVE)) {
+    queueAlert(kind, title, sub); return;
+  }
+  if (alertShown && alertKind == ALERT_MOVE && kind == ALERT_TIMER) queueAlert(alertKind, alertTitle, alertSub);
+  if (alertShown) displayFlashStop(alertKind == ALERT_TIMER ? FLASH_TIMER : FLASH_MOVE);
+  if (popupActive) { pendingNotification = true; popupActive = false; }
   wakeDisplay();
   motionCancelWristDown();
   alertShown = true;
   alertKind = kind;
   alertStartMs = millis();
+  lastAlertSecond = UINT32_MAX;
   snprintf(alertTitle, sizeof(alertTitle), "%s", title ? title : "");
   snprintf(alertSub, sizeof(alertSub), "%s", sub ? sub : "");
-  if (kind == ALERT_TIMER) displayFlash(3, true);  // until it's seen
-  else                     displayFlash(3);
+  displayFlash(3, kind == ALERT_TIMER, kind == ALERT_TIMER ? FLASH_TIMER : FLASH_MOVE);
   dirty = true;
 }
 
@@ -1554,21 +1822,22 @@ void screenNavTurn() {
     popupActive = false;
     gotoPage(PAGE_CLOCK);
   }
-  displayFlash(1);
+  if (!callShown && !alertShown && !otaActive()) displayFlash(1, false, FLASH_NAVIGATION);
   dirty = true;
 }
 
 void screenOnFlick() {
-  if (isDisplayAsleep()) return;
+  if (otaActive() || isDisplayAsleep()) return;
   if (callShown) {
     callShown = false;
-    displayFlashStop();
+    displayFlashStop(FLASH_CALL);
   } else if (alertShown) {
     dismissAlert();
   } else if (popupActive) {
     popupActive = false;
+    displayFlashStop(FLASH_NOTIFICATION);
     notifMarkAllRead();
-  } else if (currentPage == PAGE_MUSIC && bleConnected()) {
+  } else if (currentPage == PAGE_MUSIC && bleConnectedAny()) {
     bleSendCommand(CMD_NEXT_TRACK);
     screenToast("Next track");
   } else {
@@ -1579,11 +1848,22 @@ void screenOnFlick() {
 }
 
 void screenShowNotification() {
+  brightnessStopHold();
+  gamesPause();
+  if (callShown || alertShown || otaActive()) { pendingNotification = true; return; }
   wakeDisplay();
   motionCancelWristDown();
   popupActive = true;
   popupStartMs = millis();
   lastPopupBarMs = 0;
+  // Only a visible notification owns a pulse. Queued lower-priority messages
+  // cannot flash over a call/timer/movement alert or an OTA progress screen.
+  static uint32_t lastBuzzMs = 0;
+  static bool buzzedOnce = false;
+  if (!buzzedOnce || millis() - lastBuzzMs >= NOTIF_BUZZ_COOLDOWN_MS) {
+    motorPulse(); displayFlash(2, false, FLASH_NOTIFICATION);
+    lastBuzzMs = millis(); buzzedOnce = true;
+  }
   dirty = true;
 }
 
@@ -1595,6 +1875,7 @@ void screenToast(const char *msg) {
 }
 
 void screenOnSleep() {
+  brightnessStopHold();
   popupActive = false;
   toastUntilMs = 0;
   // Back to the clock for the next wake, unless a running timer or stopwatch
@@ -1607,6 +1888,7 @@ void screenOnSleep() {
 
 bool screenWantsLongIdle() {
   return callShown || alertShown || currentPage == PAGE_CAMERA ||
+         (currentPage == PAGE_GAMES && gamesIsOpen()) ||
          (currentPage == PAGE_FIND && phoneRinging);
 }
 

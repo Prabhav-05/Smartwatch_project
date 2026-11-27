@@ -194,9 +194,9 @@ static void test_hhmm_and_window() {
 
 static void test_lipo_curve() {
   CHECK(lipoPercentFromMv(4250) == 100);
-  CHECK(lipoPercentFromMv(4200) == 100);
-  CHECK(lipoPercentFromMv(3840) == 50);
-  CHECK(lipoPercentFromMv(3270) == 0);
+  CHECK(lipoPercentFromMv(4140) == 100);
+  CHECK(lipoPercentFromMv(3840) == 52);
+  CHECK(lipoPercentFromMv(3100) == 0);
   CHECK(lipoPercentFromMv(3000) == 0);
   // Monotonic and inside 0..100 across the whole range.
   int prev = -1;
@@ -206,9 +206,9 @@ static void test_lipo_curve() {
     CHECK(p >= prev);
     prev = p;
   }
-  // The flat middle of the curve: 3.80 V is ~40%, not the ~55% a straight
-  // 3.3–4.2 V line would claim.
-  CHECK(lipoPercentFromMv(3800) == 40);
+  // The middle stays flatter than a straight 3.3-4.2 V line, but the endpoints
+  // are tuned for the watch's loaded in-device measurement.
+  CHECK(lipoPercentFromMv(3800) == 42);
 }
 
 static void test_step_goal_clamp() {
@@ -258,6 +258,9 @@ static void test_nav_turn() {
   CHECK(navTurnFromText("At the roundabout, take the 2nd exit") == TURN_ROUNDABOUT);
   CHECK(navTurnFromText("Your destination is on the left") == TURN_ARRIVE);
   CHECK(navTurnFromText("Head north on Ring Rd") == TURN_STRAIGHT);
+  CHECK(navTurnFromText("Continue on Brighton Road") == TURN_STRAIGHT);
+  CHECK(navTurnFromText("Continue onto Right Bank Road") == TURN_STRAIGHT);
+  CHECK(navTurnFromText("Turn left onto Roundabout Drive") == TURN_LEFT);
   CHECK(navTurnFromText("Continue straight") == TURN_STRAIGHT);
   // The first side mentioned wins over a place name later in the text.
   CHECK(navTurnFromText("Turn left onto Right Bank Rd") == TURN_LEFT);

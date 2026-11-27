@@ -8,12 +8,10 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicInteger
 import android.annotation.SuppressLint
 
 private const val SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
@@ -62,7 +60,7 @@ private const val DIRECT_CONNECT_TIMEOUT_MS = 20_000L
 // Link up → ready (MTU, services, subscribed) takes about a second. Android
 // sometimes drops one of those requests without ever calling back; past this
 // the link is dropped and set up again instead of waiting forever.
-private const val SETUP_TIMEOUT_MS = 15_000L
+private const val SETUP_TIMEOUT_MS = 35_000L
 private const val SETUP_RETRY_MS = 500L
 
 // How long to wait for onCharacteristicWrite before giving up on a write.
@@ -72,8 +70,9 @@ private const val WRITE_ACK_TIMEOUT_MS = 1_500L
 private const val OTA_WRITE_TIMEOUT_MS = 5_000L
 private const val OTA_VERIFY_TIMEOUT_MS = 30_000L
 
-// Serialized write queue depth — bursts beyond this drop the oldest payload.
+// Bounded priority queue: coalesce state and evict ordinary notifications first.
 private const val WRITE_QUEUE_CAPACITY = 32
+private const val MIN_CONTROL_PAYLOAD_BYTES = 96
 
 interface BleStatusListener {
     fun onConnected(deviceName: String)
@@ -81,6 +80,7 @@ interface BleStatusListener {
     fun onScanning() {}
     fun onNotificationSent(appName: String, title: String)
     fun onRssiRead(rssi: Int)
+    fun onProtocolError(reason: String) {}
 }
 
 /** Everything the watch sends back on the TX characteristic. */
@@ -97,6 +97,8 @@ class WatchBleManager(private val context: Context) {
     }
 
     private var scanner: BluetoothLeScanner? = null
+    @Volatile private var scanCallback: ScanCallback? = null
+    private val reconnectGate = ReconnectGate()
     private var gatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
     private var mediaChar: BluetoothGattCharacteristic? = null
@@ -105,8 +107,7 @@ class WatchBleManager(private val context: Context) {
 
     private var _isConnected = false
     val isConnected get() = _isConnected
-    private var isScanning = false
-    private var isAutoConnecting = false
+    private val isScanning get() = reconnectGate.isScanning()
     private var isDestroyed = false
     // Notifications that arrived while disconnected, oldest first, sent after
     // the reconnect sync (see sendHeldNotifications). Commands aren't queued:
@@ -120,13 +121,25 @@ class WatchBleManager(private val context: Context) {
     // Only one GATT write may be in flight at a time. A single consumer coroutine
     // drains this queue so concurrent notifications can't race writeCharacteristic.
     // appName/title are set for notifications only (for the "last sent" card).
-    private data class WriteJob(val payload: String, val appName: String? = null, val title: String? = null)
-    private val writeQueue = Channel<WriteJob>(
-        capacity = WRITE_QUEUE_CAPACITY,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST
-    )
+    private data class WriteJob(val payload: String, val appName: String? = null, val title: String? = null,
+                                val key: String? = null, val valid: (() -> Boolean)? = null, val remaining: List<String> = emptyList())
+    private val writeQueue = OutboundQueue<WriteJob>(WRITE_QUEUE_CAPACITY)
+    private val writeSignal = Channel<Unit>(Channel.CONFLATED)
     private var writerJob: Job? = null
-    private val queuedWrites = AtomicInteger(0)  // queued + in flight
+    @Volatile private var generation = 0L
+    @Volatile private var info: WatchProtocol.DeviceInfo? = null
+    val supportsAgenda: Boolean get() = info?.agendaSnapshots == true
+    val supportsBrightness: Boolean get() = info?.brightnessSync == true
+    private val agendaRevision = java.util.concurrent.atomic.AtomicLongArray(2)
+    @Volatile private var infoAck: CompletableDeferred<WatchProtocol.DeviceInfo>? = null
+    @Volatile private var lastInfoGeneration = -1L
+    private var handshakeJob: Job? = null
+    private var nextSequence = 1L
+    @Volatile private var receiptId: Long? = null
+    @Volatile private var receiptAck: CompletableDeferred<String>? = null
+    private val sessionGate = GattSessionGate<BluetoothGatt>()
+    @Volatile private var pendingWriteToken: Long? = null
+    @Volatile private var pendingDescriptorClient: BluetoothGatt? = null
     @Volatile private var inBurst = false
 
     // Completed by onCharacteristicWrite so the writer can serialize on the ack.
@@ -146,7 +159,10 @@ class WatchBleManager(private val context: Context) {
     var commandListener: WatchCommandListener? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob() + CoroutineExceptionHandler { _, e ->
+        Log.e(TAG, "BLE task failed", e)
+        mainHandler.post { statusListener?.onProtocolError("Bluetooth operation failed; reconnect the watch") }
+    })
 
     private val scanTimeoutRunnable = Runnable {
         if (isScanning) {
@@ -171,6 +187,21 @@ class WatchBleManager(private val context: Context) {
     // Always close the previous client before opening a new one, and cancel any
     // pending auto-connect timeout.
     private fun closeGatt() {
+        reconnectGate.closed()
+        sessionGate.clear()
+        generation++
+        _isConnected = false
+        negotiatedMtu = 23
+        info = null
+        lastInfoGeneration = -1
+        handshakeJob?.cancel()
+        handshakeJob = null
+        infoAck?.cancel(); infoAck = null
+        pendingWriteAck?.complete(false); pendingWriteAck = null
+        pendingWriteToken = null
+        receiptAck?.complete("DISCONNECTED"); receiptAck = null; receiptId = null
+        otaCccdAck?.complete(false); otaCccdAck = null; pendingDescriptorClient = null
+        writeQueue.clear()
         mainHandler.removeCallbacks(autoConnectTimeoutRunnable)
         mainHandler.removeCallbacks(setupTimeoutRunnable)
         try { gatt?.disconnect() } catch (_: Exception) { }
@@ -326,18 +357,29 @@ class WatchBleManager(private val context: Context) {
             ScanFilter.Builder().setDeviceName(DEVICE_NAME).build()
         )
 
+        val scanToken = reconnectGate.beginScan() ?: return
+        val callback = createScanCallback(scanToken)
+        scanCallback = callback
         Log.d(TAG, "Starting BLE scan for $DEVICE_NAME...")
-        isScanning = true
         mainHandler.post { statusListener?.onScanning() }
         try {
-            scanner?.startScan(filters, settings, scanCallback)
+            scanner?.startScan(filters, settings, callback)
+            // A background connect can finish on a Binder thread between
+            // claiming a scan token and Android registering its callback.
+            if (!reconnectGate.isCurrentScan(scanToken)) {
+                scanner?.stopScan(callback)
+                if (scanCallback === callback) scanCallback = null
+                return
+            }
         } catch (e: SecurityException) {
             Log.e(TAG, "SecurityException starting scan", e)
-            isScanning = false
+            reconnectGate.failScan(scanToken)
+            scanCallback = null
             return
         } catch (e: Exception) {
             Log.e(TAG, "Exception starting scan", e)
-            isScanning = false
+            reconnectGate.failScan(scanToken)
+            scanCallback = null
             return
         }
 
@@ -370,9 +412,11 @@ class WatchBleManager(private val context: Context) {
     }
 
     private fun stopScanInternal() {
-        isScanning = false
+        reconnectGate.stopScan()
+        val callback = scanCallback
+        scanCallback = null
         try {
-            scanner?.stopScan(scanCallback)
+            if (callback != null) scanner?.stopScan(callback)
         } catch (e: SecurityException) {
             Log.e(TAG, "SecurityException stopping scan", e)
         } catch (e: Exception) {
@@ -386,13 +430,15 @@ class WatchBleManager(private val context: Context) {
         stopScanInternal()
     }
 
-    private val scanCallback = object : ScanCallback() {
+    private fun createScanCallback(token: Long) = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val name = result.device.name ?: ""
+            if (!reconnectGate.isCurrentScan(token) || isDestroyed) return
+            val name = result.scanRecord?.deviceName ?: result.device.name ?: ""
             val matchesName = name == DEVICE_NAME
             val matchesUuid = result.scanRecord?.serviceUuids
                 ?.contains(android.os.ParcelUuid(UUID.fromString(SERVICE_UUID))) == true
             if (matchesName || matchesUuid) {
+                if (!reconnectGate.claimScan(token)) return
                 Log.d(TAG, "Found watch: ${result.device.address} (rssi=${result.rssi})")
                 lastRssi = result.rssi
                 stopScanInternal()
@@ -401,19 +447,20 @@ class WatchBleManager(private val context: Context) {
             }
         }
         override fun onScanFailed(errorCode: Int) {
+            if (!reconnectGate.failScan(token)) return
             Log.e(TAG, "Scan failed: $errorCode")
-            isScanning = false
+            scanCallback = null
             scheduleReconnect()
         }
     }
 
     private fun connect(device: BluetoothDevice, autoConnect: Boolean) {
         Log.d(TAG, "Connecting to ${device.address} (autoConnect=$autoConnect)...")
-        isAutoConnecting = autoConnect
 
         // Close any previous client first — leaking clients exhausts Android's
         // per-app GATT limit and permanently breaks reconnection.
         closeGatt()
+        reconnectGate.beginAttempt(autoConnect)
 
         try {
             gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -421,6 +468,7 @@ class WatchBleManager(private val context: Context) {
             } else {
                 device.connectGatt(context, autoConnect, gattCallback)
             }
+            gatt?.let { sessionGate.attach(it) }
         } catch (e: SecurityException) {
             Log.e(TAG, "SecurityException during connect", e)
             scheduleReconnect()
@@ -457,7 +505,7 @@ class WatchBleManager(private val context: Context) {
 
     /** Subscribe to the watch's command characteristic; true if Android took the request. */
     private fun subscribeCommands(gatt: BluetoothGatt, mc: BluetoothGattCharacteristic): Boolean {
-        gatt.setCharacteristicNotification(mc, true)
+        if (!sessionGate.isCurrent(gatt) || !gatt.setCharacteristicNotification(mc, true)) return false
         val descriptor = mc.getDescriptor(UUID.fromString(CCCD_UUID)) ?: return false
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
@@ -475,15 +523,17 @@ class WatchBleManager(private val context: Context) {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     // Ignore callbacks from a client we've already superseded.
-                    if (this@WatchBleManager.gatt !== gatt) {
+                    if (!sessionGate.isCurrent(gatt)) {
                         Log.d(TAG, "Ignoring connect from stale GATT client")
                         try { gatt.close() } catch (_: Exception) { }
                         return
                     }
                     mainHandler.removeCallbacks(autoConnectTimeoutRunnable)
+                    reconnectGate.connected()
                     Log.d(TAG, "GATT connected (status=$status)")
                     if (status != BluetoothGatt.GATT_SUCCESS) {
-                        Log.w(TAG, "Connected with non-success status $status, still proceeding")
+                        failLink(gatt, "Bluetooth connection failed ($status); reconnecting")
+                        return
                     }
                     // Cancel any pending reconnect attempts
                     mainHandler.removeCallbacks(reconnectRunnable)
@@ -492,11 +542,8 @@ class WatchBleManager(private val context: Context) {
                     mainHandler.removeCallbacks(setupTimeoutRunnable)
                     mainHandler.postDelayed(setupTimeoutRunnable, SETUP_TIMEOUT_MS)
 
-                    try {
-                        val refreshMethod = gatt.javaClass.getMethod("refresh")
-                        val success = refreshMethod.invoke(gatt) as Boolean
-                        Log.d(TAG, "GATT cache refresh: $success")
-                    } catch (_: Exception) { }
+                    // Keep Android's shared bonded-device cache intact. Hidden
+                    // refresh() here races encryption/HID discovery on reconnect.
                     // Refused (busy) means no onMtuChanged either: go on without it.
                     val mtuRequested = try { gatt.requestMtu(247) } catch (e: Exception) {
                         Log.e(TAG, "requestMtu failed", e)
@@ -514,11 +561,20 @@ class WatchBleManager(private val context: Context) {
                     }
                     Log.d(TAG, "GATT disconnected (status=$status)")
                     val wasConnected = _isConnected
+                    reconnectGate.closed()
+                    sessionGate.retire(gatt)
                     _isConnected = false
                     writeChar = null
                     mediaChar = null
                     inBurst = false
-                    queuedWrites.set(0)  // whatever is queued now fails fast
+                    generation++
+                    negotiatedMtu = 23; info = null; lastInfoGeneration = -1
+                    handshakeJob?.cancel(); handshakeJob = null
+                    infoAck?.cancel(); infoAck = null
+                    receiptAck?.complete("DISCONNECTED"); receiptAck = null; receiptId = null
+                    pendingWriteToken = null
+                    otaCccdAck?.complete(false); otaCccdAck = null; pendingDescriptorClient = null
+                    writeQueue.clear()
                     mainHandler.removeCallbacks(dropPriorityRunnable)
                     mainHandler.removeCallbacks(autoConnectTimeoutRunnable)
                     mainHandler.removeCallbacks(setupTimeoutRunnable)
@@ -553,12 +609,14 @@ class WatchBleManager(private val context: Context) {
         }
 
         override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            if (!sessionGate.isCurrent(gatt)) return
             Log.d(TAG, "MTU changed to $mtu (status=$status)")
             if (status == BluetoothGatt.GATT_SUCCESS) negotiatedMtu = mtu
             discoverServicesOrRetry(gatt)
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            if (!sessionGate.isCurrent(gatt)) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.e(TAG, "Service discovery failed: $status")
                 gatt.disconnect()
@@ -589,14 +647,14 @@ class WatchBleManager(private val context: Context) {
                 if (!sent) {
                     Log.w(TAG, "Subscribe refused — retrying")
                     mainHandler.postDelayed({
-                        if (this@WatchBleManager.gatt === gatt && !_isConnected) {
+                        if (sessionGate.isCurrent(gatt) && !_isConnected) {
                             try { subscribeCommands(gatt, mc) } catch (_: Exception) { }
                         }
                     }, SETUP_RETRY_MS)
                 }
                 return
             }
-            markConnectionReady(gatt)
+            failLink(gatt, "The watch has no command subscription; update its firmware")
         }
 
         override fun onDescriptorWrite(
@@ -604,16 +662,19 @@ class WatchBleManager(private val context: Context) {
             descriptor: BluetoothGattDescriptor,
             status: Int
         ) {
+            if (!sessionGate.isCurrent(gatt)) return
             val cccdUuid = UUID.fromString(CCCD_UUID)
             if (descriptor.uuid != cccdUuid) return
             if (descriptor.characteristic.uuid == UUID.fromString(OTA_CHAR_UUID)) {
-                otaCccdAck?.complete(status == BluetoothGatt.GATT_SUCCESS)  // firmware update
-            } else {
-                markConnectionReady(gatt)
+                if (pendingDescriptorClient === gatt) otaCccdAck?.complete(status == BluetoothGatt.GATT_SUCCESS)
+            } else if (descriptor.characteristic.uuid == UUID.fromString(MEDIA_CHAR_UUID)) {
+                if (status == BluetoothGatt.GATT_SUCCESS) identifyWatch(gatt)
+                else failLink(gatt, "The watch rejected command notifications; retry pairing")
             }
         }
 
         override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
+            if (!sessionGate.isCurrent(gatt)) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 lastRssi = rssi
                 mainHandler.post { statusListener?.onRssiRead(rssi) }
@@ -625,6 +686,8 @@ class WatchBleManager(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
+            val token = sessionGate.complete(gatt, characteristic.uuid.toString()) ?: return
+            if (pendingWriteToken != token) return
             val ack = pendingWriteAck
             pendingWriteAck = null
             if (status != BluetoothGatt.GATT_SUCCESS) {
@@ -638,7 +701,7 @@ class WatchBleManager(private val context: Context) {
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic
         ) {
-            handleCharacteristicChanged(characteristic, characteristic.value)
+            if (sessionGate.isCurrent(gatt)) handleCharacteristicChanged(gatt, characteristic, characteristic.value)
         }
 
         override fun onCharacteristicChanged(
@@ -646,39 +709,45 @@ class WatchBleManager(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray
         ) {
-            handleCharacteristicChanged(characteristic, value)
+            if (sessionGate.isCurrent(gatt)) handleCharacteristicChanged(gatt, characteristic, value)
         }
 
-        private fun handleCharacteristicChanged(characteristic: BluetoothGattCharacteristic, value: ByteArray) {
+        private fun handleCharacteristicChanged(client: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) {
             if (characteristic.uuid == UUID.fromString(OTA_CHAR_UUID)) {
                 otaReplies?.trySend(value.copyOf())
                 return
             }
             if (characteristic.uuid == UUID.fromString(MEDIA_CHAR_UUID) && value.isNotEmpty()) {
+                val text = value.toString(Charsets.UTF_8)
+                WatchProtocol.deviceInfo(text)?.let { parsed ->
+                    info = parsed; lastInfoGeneration = generation; infoAck?.complete(parsed)
+                    return
+                }
+                if (text.startsWith("ACK|")) {
+                    val fields = text.split('|')
+                    if (fields.size == 3 && fields[1].toLongOrNull() == receiptId) receiptAck?.complete(fields[2])
+                    return
+                }
                 val cmd = value[0].toInt() and 0xFF
                 val copy = value.copyOf()
                 Log.d(TAG, "Watch command $cmd (${value.size} bytes)")
-                mainHandler.post { commandListener?.onWatchCommand(cmd, copy) }
+                mainHandler.post { if (sessionGate.isCurrent(client)) commandListener?.onWatchCommand(cmd, copy) }
             }
         }
     }
 
     private fun markConnectionReady(gatt: BluetoothGatt) {
-        if (this.gatt !== gatt || _isConnected) return   // stale client, or a repeated ack
+        if (!sessionGate.isCurrent(gatt) || _isConnected) return
         _isConnected = true
         mainHandler.removeCallbacks(autoConnectTimeoutRunnable)
         mainHandler.removeCallbacks(setupTimeoutRunnable)
-        isAutoConnecting = try {
-            gatt.device.bondState == BluetoothDevice.BOND_BONDED
-        } catch (_: Exception) { isAutoConnecting }
-
         // Clear reconnect state
         reconnectPhase = 0
         mainHandler.removeCallbacks(reconnectRunnable)
 
-        val deviceName = try { gatt.device.name } catch (_: Exception) { null }
-            ?: currentDeviceAddress
-            ?: "Watch"
+        // The protocol handshake has identified our watch. Android may still
+        // cache a missing/generic GAP name; transport addresses are not labels.
+        val deviceName = DEVICE_NAME
 
         Log.d(TAG, "Watch ready: $deviceName")
         mainHandler.post { statusListener?.onConnected(deviceName) }
@@ -698,7 +767,7 @@ class WatchBleManager(private val context: Context) {
             heldNotifications.filter { it.atMs >= cutoff }.also { heldNotifications.clear() }
         }
         if (held.isNotEmpty()) Log.d(TAG, "Sending ${held.size} held notification(s)")
-        held.forEach { enqueueWrite(it.job) }
+        held.filter { it.job.valid?.invoke() != false }.forEach { enqueueWrite(it.job) }
     }
 
     fun readRssi() {
@@ -709,15 +778,17 @@ class WatchBleManager(private val context: Context) {
 
     fun getLastRssi(): Int? = lastRssi
 
-    val isReady: Boolean get() = _isConnected && writeChar != null && gatt != null
+    val isReady: Boolean get() = _isConnected && writeChar != null && sessionGate.isCurrent(gatt)
 
     /** A phone notification for the watch popup ("NOTIF|app|text"). Kept and
      *  delivered on reconnect if the watch is out of range. */
-    fun sendNotification(appName: String, text: String) {
-        val job = WriteJob(WatchProtocol.notification(appName, text), appName, text)
+    fun sendNotification(appName: String, text: String, notificationKey: String? = null, valid: (() -> Boolean)? = null) {
+        if (valid?.invoke() == false) return
+        val job = WriteJob(WatchProtocol.notification(appName, text), appName, text, notificationKey?.let { "NOTIF:$it" }, valid)
         if (!isReady) {
             Log.d(TAG, "Not connected — holding notification from $appName")
             synchronized(heldNotifications) {
+                if (job.key != null) heldNotifications.removeAll { it.job.key == job.key }
                 heldNotifications.addLast(HeldNotification(job, System.currentTimeMillis()))
                 while (heldNotifications.size > HELD_NOTIF_MAX) heldNotifications.removeFirst()
             }
@@ -726,9 +797,16 @@ class WatchBleManager(private val context: Context) {
         enqueueWrite(job)
     }
 
+    fun cancelNotification(key: String) {
+        writeQueue.remove("NOTIF:$key")
+        synchronized(heldNotifications) { heldNotifications.removeAll { it.job.key == "NOTIF:$key" } }
+    }
+
     /** An incoming call. Unlike notifications it isn't held while the watch is
      *  away: a call is only worth showing while it rings. */
-    fun sendCall(caller: String, app: String) = sendRaw(WatchProtocol.call(caller, app))
+    fun sendCall(caller: String, app: String, valid: (() -> Boolean)? = null) {
+        if (isReady && valid?.invoke() != false) enqueueWrite(WriteJob(WatchProtocol.call(caller, app), valid = valid))
+    }
 
     fun sendCallEnded() = sendRaw(WatchProtocol.callEnded())
 
@@ -745,86 +823,168 @@ class WatchBleManager(private val context: Context) {
         enqueueWrite(WriteJob(message))
     }
 
-    // ---- Serialized writer --------------------------------------------------
-    // A single consumer coroutine drains the queue so only one GATT write is in
-    // flight at a time. A per-message coroutine previously raced
-    // writeCharacteristic, and every loser silently dropped its payload.
-    private fun enqueueWrite(job: WriteJob) {
-        startWriterIfNeeded()
-        if (writeQueue.trySend(job).isFailure) {
-            Log.w(TAG, "Write queue rejected payload")
-            return
-        }
-        // A backlog is building up: speed the link up until it's drained.
-        if (queuedWrites.incrementAndGet() >= BURST_QUEUE_DEPTH) mainHandler.post { requestBurstPriority() }
+    /** One bounded continuation per day; each packet yields to calls/controls. */
+    @Synchronized fun sendAgendaWindow(day: Int, messages: List<String>) {
+        if (!isReady || day !in 0..1 || messages.isEmpty()) return
+        val revision = agendaRevision.incrementAndGet(day)
+        val epoch = generation
+        writeQueue.remove("AGENDA2:$day")
+        enqueueWrite(WriteJob(messages.first(), key = "AGENDA2:$day",
+            valid = { generation == epoch && agendaRevision.get(day) == revision }, remaining = messages.drop(1)))
+    }
+    @Synchronized private fun continueBatch(job: WriteJob) {
+        if (job.remaining.isEmpty() || job.valid?.invoke() == false || !isReady) return
+        enqueueWrite(job.copy(payload = job.remaining.first(), remaining = job.remaining.drop(1)))
     }
 
-    private fun startWriterIfNeeded() {
+    // Queue count comes from the bounded queue itself; replacements never inflate it.
+    private fun enqueueWrite(job: WriteJob) {
+        if (job.payload.startsWith("AGENDA|")) writeQueue.removePrefix("EVT:")
+        if (!writeQueue.offer(job, job.key ?: WatchProtocol.stateKey(job.payload), WatchProtocol.priority(job.payload))) {
+            mainHandler.post { statusListener?.onProtocolError("Watch traffic is busy; a noncritical item was not queued") }
+            return
+        }
+        startWriterIfNeeded()
+        writeSignal.trySend(Unit)
+        if (job.remaining.isNotEmpty() || writeQueue.size() >= BURST_QUEUE_DEPTH) mainHandler.post { requestBurstPriority() }
+    }
+
+    @Synchronized private fun startWriterIfNeeded() {
         if (writerJob?.isActive == true) return
         writerJob = scope.launch {
-            for (job in writeQueue) {
-                try {
-                    writePayload(job)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.e(TAG, "Writer loop error", e)
-                } finally {
-                    if (queuedWrites.decrementAndGet() < 0) queuedWrites.set(0)
+            for (signal in writeSignal) {
+                while (true) {
+                    val job = writeQueue.poll() ?: break
+                    if (job.valid?.invoke() == false || !isReady) continue
+                    try { if (writePayload(job)) continueBatch(job) }
+                    catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { Log.e(TAG, "Writer failed", e) }
                 }
             }
         }
     }
 
-    private suspend fun writePayload(job: WriteJob) = gattWriteMutex.withLock {
-        val char = writeChar ?: return@withLock
-        val g = gatt ?: return@withLock
-        withContext(Dispatchers.Main) {
-            // Byte-based cap: 200 Telugu/Hindi characters are ~600 bytes, which
-            // the watch would reject outright.
-            val bytes = WatchProtocol.truncateUtf8(job.payload).toByteArray(Charsets.UTF_8)
-            val ack = CompletableDeferred<Boolean>()
-            // Set the ack slot before initiating so onCharacteristicWrite can
-            // always find it, even if it fires immediately.
-            pendingWriteAck = ack
+    private fun failLink(client: BluetoothGatt, reason: String) {
+        sessionGate.retire(client)
+        mainHandler.post {
+            if (gatt !== client) return@post
+            val wasConnected = _isConnected
+            closeGatt()
+            if (wasConnected) statusListener?.onDisconnected()
+            statusListener?.onProtocolError(reason)
+            disconnectTimeMs = System.currentTimeMillis()
+            scheduleReconnect()
+        }
+    }
+
+    private fun identifyWatch(client: BluetoothGatt) {
+        if (!sessionGate.isCurrent(client) || handshakeJob?.isActive == true || _isConnected) return
+        val epoch = generation
+        handshakeJob = scope.launch {
+            val reply = CompletableDeferred<WatchProtocol.DeviceInfo>()
+            infoAck = reply
             try {
-                val initiated: Boolean
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    val result = g.writeCharacteristic(
-                        char, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                    )
-                    initiated = (result == android.bluetooth.BluetoothStatusCodes.SUCCESS)
+                withContext(Dispatchers.Main) {
+                    if (client.device.bondState == BluetoothDevice.BOND_NONE) client.device.createBond()
+                }
+                val bonded = withTimeoutOrNull(20_000) {
+                    while (client.device.bondState != BluetoothDevice.BOND_BONDED && sessionGate.isCurrent(client)) delay(250)
+                    sessionGate.isCurrent(client) && client.device.bondState == BluetoothDevice.BOND_BONDED
+                } == true
+                if (!bonded) { failLink(client, "Pairing not completed. Hold both watch buttons to allow pairing, then retry."); return@launch }
+                val ch = writeChar ?: return@launch
+                var sent = false
+                repeat(3) {
+                    if (!sent && sessionGate.isCurrent(client)) {
+                        sent = rawWrite(client, ch, "HELLO|phone|2".toByteArray(), WRITE_ACK_TIMEOUT_MS)
+                        if (!sent) delay(400)
+                    }
+                }
+                val identified = if (sent) withTimeoutOrNull(5_000) { reply.await() } else null
+                if (identified == null || identified.protocol != 2 || !identified.receipts || !identified.authorizedOwner) {
+                    failLink(client, "Watch identification failed. Update firmware or retry pairing.")
+                } else if (negotiatedMtu - 3 < MIN_CONTROL_PAYLOAD_BYTES) {
+                    failLink(client, "Bluetooth MTU is too small to sync watch settings safely; reconnect the watch")
+                } else if (sessionGate.isCurrent(client) && generation == epoch) {
+                    withContext(Dispatchers.Main) { markConnectionReady(client) }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { failLink(client, "Watch setup failed: ${e.message ?: "Bluetooth error"}") }
+            finally { if (infoAck === reply) infoAck = null }
+        }
+    }
+
+    /** One stack operation. A timeout retires the client before any later write,
+     * because Android's callback carries no operation token to distinguish a late ACK. */
+    private suspend fun rawWrite(client: BluetoothGatt, char: BluetoothGattCharacteristic,
+                                 bytes: ByteArray, timeout: Long): Boolean = gattWriteMutex.withLock {
+        withContext(Dispatchers.Main) {
+            val token = sessionGate.begin(client, char.uuid.toString()) ?: return@withContext false
+            val ack = CompletableDeferred<Boolean>()
+            pendingWriteToken = token; pendingWriteAck = ack
+            try {
+                val initiated = if (Build.VERSION.SDK_INT >= 33) {
+                    client.writeCharacteristic(char, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
                 } else {
                     @Suppress("DEPRECATION")
                     char.value = bytes
                     @Suppress("DEPRECATION")
                     char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                     @Suppress("DEPRECATION")
-                    initiated = g.writeCharacteristic(char)
+                    client.writeCharacteristic(char)
                 }
-                if (!initiated) {
-                    if (pendingWriteAck === ack) pendingWriteAck = null
-                    Log.w(TAG, "writePayload could not be initiated")
-                    return@withContext
+                if (!initiated) return@withContext false
+                val ok = withTimeoutOrNull(timeout) { ack.await() }
+                if (ok == null) failLink(client, "Bluetooth write timed out; reconnecting safely")
+                ok == true
+            } finally {
+                sessionGate.finish(token)
+                if (pendingWriteAck === ack) {
+                    pendingWriteAck = null; pendingWriteToken = null
                 }
-
-                // Wait for onCharacteristicWrite before releasing the writer, so
-                // the next queued payload can't overlap this one in the stack.
-                val confirmed = withTimeoutOrNull(WRITE_ACK_TIMEOUT_MS) { ack.await() } ?: false
-                if (pendingWriteAck === ack) pendingWriteAck = null
-                if (confirmed) {
-                    if (job.appName != null) statusListener?.onNotificationSent(job.appName, job.title ?: "")
-                } else {
-                    Log.w(TAG, "writePayload not acknowledged (timeout or failure)")
-                }
-            } catch (e: SecurityException) {
-                if (pendingWriteAck === ack) pendingWriteAck = null
-                Log.e(TAG, "SecurityException in writePayload", e)
-            } catch (e: Exception) {
-                if (pendingWriteAck === ack) pendingWriteAck = null
-                Log.e(TAG, "Exception in writePayload", e)
             }
         }
+    }
+
+    private suspend fun writePayload(job: WriteJob): Boolean {
+        val client = gatt ?: return false
+        val char = writeChar ?: return false
+        val receipt = info?.receipts == true && WatchProtocol.needsReceipt(job.payload)
+        val id = nextSequence.also { nextSequence = if (it >= 0xfffffff0L) 1 else it + 1 }
+        val prefix = if (receipt) "SEQ|$id|" else ""
+        val payload = WatchProtocol.fitPayload(job.payload, minOf(240, negotiatedMtu - 3) - prefix.toByteArray().size)
+        if (payload == null) {
+            mainHandler.post { statusListener?.onProtocolError("Bluetooth packet is too small to sync ${job.payload.substringBefore('|')}; reconnect the watch") }
+            return false
+        }
+        val bytes = (prefix + payload).toByteArray(Charsets.UTF_8)
+        var applied = CompletableDeferred<String>()
+        if (receipt) { receiptId = id; receiptAck = applied }
+        try {
+            repeat(if (receipt) 3 else 1) {
+                if (!sessionGate.isCurrent(client) || job.valid?.invoke() == false) return false
+                if (rawWrite(client, char, bytes, WRITE_ACK_TIMEOUT_MS)) {
+                    val result = if (receipt) withTimeoutOrNull(2_000) { applied.await() } else "OK"
+                    if (result == "OK") {
+                        if (job.appName != null) mainHandler.post { statusListener?.onNotificationSent(job.appName, job.title ?: "") }
+                        return true
+                    }
+                    if (result != null && result != "BUSY") {
+                        if (job.payload.startsWith("BRIGHT|") && result == "ERR") {
+                            sendRaw("BGET") // reconcile an intervening physical edit
+                            return false
+                        }
+                        mainHandler.post { statusListener?.onProtocolError("The watch rejected ${job.payload.substringBefore('|')}: $result") }
+                        return false
+                    }
+                    // BUSY must get a new deferred for the next attempt, same ID.
+                    if (result == "BUSY") { applied = CompletableDeferred(); receiptAck = applied }
+                }
+                delay(150)
+            }
+            failLink(client, "The watch did not confirm ${job.payload.substringBefore('|')}; reconnecting to resync")
+            return false
+        } finally { if (receiptId == id) { receiptId = null; receiptAck = null } }
     }
 
     // ---- Firmware update over Bluetooth (ota.h on the watch) -------------------
@@ -836,31 +996,7 @@ class WatchBleManager(private val context: Context) {
 
     /** One write with response on the OTA characteristic; true once acknowledged. */
     private suspend fun otaWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, bytes: ByteArray): Boolean =
-        gattWriteMutex.withLock {
-            withContext(Dispatchers.Main) {
-                val ack = CompletableDeferred<Boolean>()
-                pendingWriteAck = ack
-                val initiated = try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        g.writeCharacteristic(ch, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) ==
-                            android.bluetooth.BluetoothStatusCodes.SUCCESS
-                    } else {
-                        @Suppress("DEPRECATION")
-                        ch.value = bytes
-                        @Suppress("DEPRECATION")
-                        ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                        @Suppress("DEPRECATION")
-                        g.writeCharacteristic(ch)
-                    }
-                } catch (e: Exception) {
-                    Log.e(TAG, "OTA write failed", e)
-                    false
-                }
-                val ok = initiated && (withTimeoutOrNull(OTA_WRITE_TIMEOUT_MS) { ack.await() } ?: false)
-                if (pendingWriteAck === ack) pendingWriteAck = null
-                ok
-            }
-        }
+        rawWrite(g, ch, bytes, OTA_WRITE_TIMEOUT_MS)
 
     private suspend fun enableOtaNotifications(g: BluetoothGatt, ch: BluetoothGattCharacteristic): Boolean =
         gattWriteMutex.withLock {
@@ -868,9 +1004,10 @@ class WatchBleManager(private val context: Context) {
                 val descriptor = ch.getDescriptor(UUID.fromString(CCCD_UUID)) ?: return@withContext false
                 val ack = CompletableDeferred<Boolean>()
                 otaCccdAck = ack
+                pendingDescriptorClient = g
                 val initiated = try {
-                    g.setCharacteristicNotification(ch, true)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    if (!sessionGate.isCurrent(g) || !g.setCharacteristicNotification(ch, true)) false
+                    else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         g.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
                             android.bluetooth.BluetoothStatusCodes.SUCCESS
                     } else {
@@ -884,7 +1021,8 @@ class WatchBleManager(private val context: Context) {
                     false
                 }
                 val ok = initiated && (withTimeoutOrNull(OTA_WRITE_TIMEOUT_MS) { ack.await() } ?: false)
-                otaCccdAck = null
+                if (!ok && initiated) failLink(g, "Updater subscription timed out or failed")
+                otaCccdAck = null; pendingDescriptorClient = null
                 ok
             }
         }
@@ -892,7 +1030,7 @@ class WatchBleManager(private val context: Context) {
     /** Start sending [image] (firmware.bin) to the watch; progress in
      *  [WatchOta.state]. Runs in this manager's scope, so it carries on when the
      *  app goes to the background. False if one is already running. */
-    fun startOta(image: ByteArray): Boolean {
+    @Synchronized fun startOta(image: ByteArray): Boolean {
         if (otaRunning) return false
         otaRunning = true
         scope.launch {
@@ -904,10 +1042,13 @@ class WatchBleManager(private val context: Context) {
     private suspend fun runOta(image: ByteArray) {
         val g = gatt
         val ch = otaChar
-        val replies = Channel<ByteArray>(Channel.UNLIMITED)
+        val replies = Channel<ByteArray>(16)
+        val originalGeneration = generation
+        val expectedBuild = WatchOta.buildId(image)
         try {
             WatchOta.check(image)?.let { otaFail(it) }
             if (!isReady || g == null) otaFail("The watch isn't connected")
+            if (info?.ownerBoundOta != true) otaFail("Update the watch over USB before using this updater")
             if (ch == null) otaFail("The watch's firmware is too old to update over Bluetooth — flash it over USB once")
             otaReplies = replies
             if (!enableOtaNotifications(g, ch)) otaFail("Couldn't talk to the watch's updater")
@@ -922,7 +1063,7 @@ class WatchBleManager(private val context: Context) {
             val start = withTimeoutOrNull(10_000L) { replies.receive() } ?: otaFail("No answer from the watch")
             if (start.size < 2 || start[1].toInt() != 0) otaFail(WatchOta.statusText(start.getOrElse(1) { -1 }.toInt()))
 
-            val chunk = (negotiatedMtu - 3 - 5).coerceIn(20, 240)  // ATT header, then [2][offset]
+            val chunk = (negotiatedMtu - 3 - 5).coerceIn(1, 240)  // ATT header, then [2][offset]
             var off = 0
             while (off < image.size) {
                 val n = minOf(chunk, image.size - off)
@@ -940,23 +1081,45 @@ class WatchBleManager(private val context: Context) {
             val end = withTimeoutOrNull(OTA_VERIFY_TIMEOUT_MS) { replies.receive() }
                 ?: otaFail("The watch didn't confirm the update")
             if (end.size < 2 || end[1].toInt() != 0) otaFail(WatchOta.statusText(end.getOrElse(1) { -1 }.toInt()))
-            WatchOta.state.value = OtaState.Done  // the watch restarts into it now
-            Log.d(TAG, "Firmware update done (${image.size} bytes)")
-        } catch (e: OtaFailure) {
+            WatchOta.state.value = OtaState.Rebooting
+            val booted = withTimeoutOrNull(90_000L) {
+                var lastProbe = 0L
+                while (true) {
+                    val running = info
+                    if (lastInfoGeneration > originalGeneration && isReady && running != null) {
+                        if (running.build != expectedBuild) otaFail("The watch returned to a different firmware build; the update may have rolled back")
+                        if (running.healthy) return@withTimeoutOrNull true
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (now - lastProbe >= 2_000) { sendRaw("HELLO|phone|2"); lastProbe = now }
+                    }
+                    delay(250)
+                }
+                @Suppress("UNREACHABLE_CODE") false
+            } == true
+            if (!booted) otaFail("Firmware was transferred, but the new build did not confirm a healthy restart. Reconnect the watch to verify.")
+            WatchOta.state.value = OtaState.Done
+            Log.d(TAG, "Firmware update verified after reboot (${image.size} bytes)")
+        } catch (e: CancellationException) {
+            WatchOta.state.value = OtaState.Failed("Update cancelled; reconnect to verify the watch")
+            throw e
+        } catch (e: Exception) {
             Log.w(TAG, "Firmware update failed: ${e.message}")
-            if (g != null && ch != null && isReady) {
+            if (g != null && ch != null && this.gatt === g && isReady) {
                 try { otaWrite(g, ch, byteArrayOf(4)) } catch (_: Exception) { }  // abort on the watch
             }
             WatchOta.state.value = OtaState.Failed(e.message ?: "Update failed")
         } finally {
             otaReplies = null
+            replies.close()
             mainHandler.post { requestBurstPriority() }  // back to low power after the hold
         }
     }
 
     fun destroy() {
         isDestroyed = true
-        writeQueue.close()
+        sessionGate.clear()
+        writeQueue.clear()
+        writeSignal.close()
         scope.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         try { stopScanInternal() } catch (_: Exception) { }

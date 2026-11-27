@@ -51,6 +51,12 @@ static bool     intUsable          = true;    // false: INT line stuck high, tim
 static uint8_t  intStuckCount      = 0;       // interrupts in a row that left INT high
 static bool     stillMode          = false;   // slow batches + motion interrupt armed
 static uint32_t lastReadMs         = 0;
+static uint32_t lastUserActivityMs = 0, lastProbeMs = 0, lastSampleMs = 0;
+static uint8_t consecutiveReadFailures = 0;
+static bool intHandlerInstalled = false;
+static bool gameMode = false, gameSampleValid = false;
+static int16_t gameX = 0, gameY = 0;
+static uint32_t gameSampleMs = 0;
 static uint32_t lastSignificantMotionTime = 0;  // > 200 mg: Smart AOD idle timer
 static uint32_t lastWornMotionMs   = 0;         // > WORN_DEVIATION_MG: not-worn timer
 static bool     shakeDetectedFlag  = false;   // "just shook" flag (freshness-windowed)
@@ -64,6 +70,7 @@ static int16_t  stepsDayTag        = -1;      // month*100+day of the current st
 static MotionParams  params;
 static StepDetector  stepDet(params);
 static RaiseDetector raiseDet(params);
+static StillnessTracker physicalStillness;
 static bool     raisePending       = false;
 static uint32_t raiseAtMs          = 0;
 static bool     wristDownPending   = false;
@@ -121,6 +128,7 @@ static bool intWireOk(int *idleHigh = nullptr, int *idleLow = nullptr) {
 // Batch period. Still, the motion interrupt says when to look sooner; without
 // a working INT wire a raise would wait for the slow batch, so poll faster.
 static uint32_t readPeriod() {
+  if (gameMode) return SAMPLE_MS;
   if (!stillMode) return MOTION_ACTIVE_READ_MS;
   return intUsable ? MOTION_STILL_READ_MS : MOTION_STILL_READ_NOINT_MS;
 }
@@ -156,6 +164,12 @@ bool motionIsMpuAt(uint8_t addr) {
 }
 
 void motionSetup() {
+  lastProbeMs = millis();
+  mpuReady = false;
+  gameSampleValid = false;
+  stillMode = false;
+  gpio_intr_disable((gpio_num_t)PIN_MOTION_INT);
+  gpio_wakeup_disable((gpio_num_t)PIN_MOTION_INT);
   Serial.println("[Motion] Initializing MPU6050...");
 
   // Something answers at 0x68 but the ID read fails: a stuck I2C driver (see
@@ -209,7 +223,11 @@ void motionSetup() {
   io.intr_type = GPIO_INTR_DISABLE;        // handler first, then the level
   gpio_config(&io);
   if (intWireOk()) {
-    gpio_isr_handler_add((gpio_num_t)PIN_MOTION_INT, motionIsr, nullptr);  // service: powerSetup()
+    intUsable = true;
+    if (!intHandlerInstalled) {
+      gpio_isr_handler_add((gpio_num_t)PIN_MOTION_INT, motionIsr, nullptr);
+      intHandlerInstalled = true;
+    }
     gpio_wakeup_enable((gpio_num_t)PIN_MOTION_INT, GPIO_INTR_HIGH_LEVEL);  // sets the type
     gpio_intr_enable((gpio_num_t)PIN_MOTION_INT);
   } else {
@@ -219,6 +237,7 @@ void motionSetup() {
   }
 
   lastReadMs = millis();
+  consecutiveReadFailures = 0;
   lastSignificantMotionTime = lastWornMotionMs = millis();
 }
 
@@ -315,6 +334,23 @@ void motionLearnViewPose() {
 
 void motionCancelWristDown() { raiseDet.armWristDown(false); }
 
+void motionSetGameMode(bool enabled) {
+  if (enabled == gameMode) return;
+  gameMode = enabled;
+  if (enabled && mpuReady) {
+    setStillMode(false);
+    raiseDet.armWristDown(false);
+    raisePending = wristDownPending = flickPending = false;
+    powerWakeWithin(0);
+  }
+}
+
+bool motionGameSample(int16_t &x, int16_t &y) {
+  if (!mpuReady || !gameSampleValid || millis() - gameSampleMs > 250) return false;
+  x = gameX; y = gameY;
+  return true;
+}
+
 bool motionGetViewPose(int16_t v[3]) { return raiseDet.pose(v); }
 
 void motionSetViewPose(const int16_t v[3]) { raiseDet.setPose(v); }
@@ -399,6 +435,16 @@ void motionRecordDump() {
 // ---- Per-sample processing --------------------------------------------------------
 
 static void processSample(int32_t ax, int32_t ay, int32_t az, uint32_t t) {
+  lastSampleMs = t;
+  physicalStillness.feed(ax, ay, az, t);
+  const int32_t rawX = GAME_TILT_SWAP_XY ? ay : ax;
+  const int32_t rawY = GAME_TILT_SWAP_XY ? ax : ay;
+  // Smooth hand tremor; the first sample must not drift up from zero.
+  const int weight = gameMode ? 1 : 2; // less filter lag while actively steering
+  gameX = gameSampleValid ? (gameX * weight + (GAME_TILT_INVERT_X ? -rawX : rawX)) / (weight + 1) : (GAME_TILT_INVERT_X ? -rawX : rawX);
+  gameY = gameSampleValid ? (gameY * weight + (GAME_TILT_INVERT_Y ? -rawY : rawY)) / (weight + 1) : (GAME_TILT_INVERT_Y ? -rawY : rawY);
+  gameSampleValid = true;
+  gameSampleMs = t;
   recordSample(ax, ay, az);
   const int32_t magMG = motionIsqrt(ax * ax + ay * ay + az * az);
   uint32_t steps = stepDet.feed(magMG, t);
@@ -420,7 +466,7 @@ static void processSample(int32_t ax, int32_t ay, int32_t az, uint32_t t) {
     shakeDetectedMs = t;
   }
 
-  while (steps--) countStep();
+  if (!gameMode) while (steps--) countStep();
 
   switch (raiseDet.feed(ax, ay, az, magMG, t, stepDet.walking())) {
     case RaiseDetector::RAISE:
@@ -444,14 +490,14 @@ static void processSample(int32_t ax, int32_t ay, int32_t az, uint32_t t) {
 
 // Read everything the FIFO collected. Samples are SAMPLE_MS apart and the
 // newest one is (about) now, which gives every sample its timestamp.
-static void drainFifo(uint32_t now) {
+static bool drainFifo(uint32_t now) {
   uint8_t c[2];
-  if (!readRegs(REG_FIFO_COUNT_H, c, 2)) return;
+  if (!readRegs(REG_FIFO_COUNT_H, c, 2)) return false;
   uint16_t count = (uint16_t)((c[0] << 8) | c[1]);
   if (count >= FIFO_BYTES - SAMPLE_BYTES) {
     // Overflowed: the MPU dropped bytes and the sample boundaries are lost.
     fifoRestart();
-    return;
+    return true;
   }
   uint16_t samples = count / SAMPLE_BYTES;
   uint32_t t = now - (uint32_t)(samples ? samples - 1 : 0) * SAMPLE_MS;
@@ -460,7 +506,7 @@ static void drainFifo(uint32_t now) {
     uint16_t n = samples > READ_CHUNK ? READ_CHUNK : samples;
     if (!readRegs(REG_FIFO_R_W, buf, (size_t)n * SAMPLE_BYTES)) {
       fifoRestart();
-      return;
+      return false;
     }
     for (uint16_t i = 0; i < n; i++, t += SAMPLE_MS) {
       const uint8_t *p = buf + i * SAMPLE_BYTES;
@@ -471,6 +517,11 @@ static void drainFifo(uint32_t now) {
     }
     samples -= n;
   }
+  return true;
+}
+
+bool motionHealthy() {
+  return mpuReady && gameSampleValid && millis() - lastSampleMs < 5000;
 }
 
 void motionPrintDiagnostics() {
@@ -503,8 +554,15 @@ void motionPrintDiagnostics() {
 }
 
 bool motionTick() {
-  const uint32_t now = millis();
+  uint32_t now = millis();
   bool woken = false;
+
+  if (!mpuReady) {
+    const uint32_t elapsed = now - lastProbeMs;
+    if (elapsed >= 5000) motionSetup();
+    powerWakeWithin(elapsed >= 5000 ? 5000 : 5000 - elapsed);
+    now = millis(); // initialization performs timed I2C/reset work
+  }
 
   if (mpuReady) {
     bool irq = motionIrq;
@@ -531,7 +589,17 @@ bool motionTick() {
     uint32_t period = readPeriod();
     if (irq || now - lastReadMs >= period) {
       lastReadMs = now;
-      drainFifo(now);
+      const bool readOk = drainFifo(now);
+      now = millis(); // I2C reads may advance the clock
+      if (!readOk || now - lastSampleMs > 6000) {
+        if (++consecutiveReadFailures >= 3) {
+          mpuReady = false; gameSampleValid = false; lastProbeMs = now;
+          gpio_intr_disable((gpio_num_t)PIN_MOTION_INT);
+          gpio_wakeup_disable((gpio_num_t)PIN_MOTION_INT);
+          Serial.println("[Motion] Sensor unavailable - retrying in 5 seconds");
+        }
+      } else consecutiveReadFailures = 0;
+      if (!mpuReady) { powerWakeWithin(5000); return false; }
       // Back to slow batches once nothing has moved for a while (and the
       // screen is asleep: shake-to-dismiss needs fresh samples).
       if (!stillMode && isDisplayAsleep() && now - lastWornMotionMs >= MOTION_STILL_AFTER_MS)
@@ -546,7 +614,7 @@ bool motionTick() {
     if (raisePending) {
       raisePending = false;
       // Only act on a raise from this batch, not one buried in an old one.
-      if (now - raiseAtMs < 1000 && (isDisplayAsleep() || isDisplayDim())) {
+      if (!gameMode && now - raiseAtMs < 1000 && (isDisplayAsleep() || isDisplayDim())) {
         Serial.println("[Motion] Raise to wake");
         wakeDisplay();
         raiseDet.armWristDown(true);  // lowering the wrist again ends it early
@@ -555,14 +623,14 @@ bool motionTick() {
     }
     if (wristDownPending) {
       wristDownPending = false;
-      if (!isDisplayAsleep()) {
+      if (!gameMode && !isDisplayAsleep()) {
         Serial.println("[Motion] Wrist down");
         displaySleepNow();
       }
     }
     if (flickPending) {
       flickPending = false;
-      screenOnFlick();  // ignored while the screen is asleep
+      if (!gameMode) screenOnFlick();  // ignored while the screen is asleep
     }
     // Asleep by timeout instead: nothing left to end early.
     if (isDisplayAsleep() && raiseDet.wristDownArmed()) raiseDet.armWristDown(false);
@@ -588,16 +656,18 @@ bool motionCheckForShake() {
 }
 
 uint32_t motionGetIdleTimeMs() {
-  return millis() - lastSignificantMotionTime;
+  return physicalStillness.idleMs(millis());
 }
 
 void motionResetIdleTime() {
-  lastSignificantMotionTime = lastWornMotionMs = millis();
+  lastUserActivityMs = millis(); // explicit interaction only; notification wake is separate
 }
 
 uint32_t motionStillMs() {
   if (!mpuReady) return 0;
-  return millis() - lastWornMotionMs;
+  uint32_t physical = physicalStillness.idleMs(millis());
+  uint32_t interaction = millis() - lastUserActivityMs;
+  return physical < interaction ? physical : interaction;
 }
 
 bool motionPrepareDeepSleep() {

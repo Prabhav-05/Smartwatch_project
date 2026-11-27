@@ -35,6 +35,7 @@
 #include "esp_system.h"
 
 #include "battery.h"
+#include "brightness.h"
 #include "ble_notify.h"
 #include "button.h"
 #include "config.h"
@@ -265,6 +266,8 @@ void setup() {
   motionSetup();
 
   nvsLoadAll();
+  brightnessSetup();
+  timersSetup();
   weatherRestore();  // kept in RTC memory through deep sleep
 
   // ---- BLE (phone pushes time + weather once it connects) -----------------
@@ -316,6 +319,7 @@ void loop() {
 
   batteryTick();
   otaTick();    // reboots into new firmware once an update is in
+  otaConfirmBootHealth(displayHealthy() && motionHealthy());
   powerTick();  // may not return: deep sleep when the watch isn't worn
 
   // Something changed after this pass's render: draw it right away.

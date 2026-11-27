@@ -1,8 +1,16 @@
 package com.smartwatch.companion
 
 import android.app.Notification
-import android.app.Person
+import android.Manifest
 import android.content.ComponentName
+import android.content.BroadcastReceiver
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.telecom.TelecomManager
+import android.telephony.TelephonyManager
+import android.telephony.SubscriptionManager
+import androidx.core.content.ContextCompat
 import android.content.Context
 import android.media.MediaMetadata
 import android.media.session.MediaController
@@ -23,6 +31,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Calendar
 
 private const val TAG = "NotifService"
@@ -33,6 +42,8 @@ private const val DUPLICATE_WINDOW_MS = 5_000L
 // the final text is sent once it settles.
 private const val BURST_WINDOW_MS = 10_000L
 private const val BURST_SETTLE_MS = 2_500L
+// Briefly reconcile notification key changes without losing the ringing call.
+private const val CALL_RECONCILE_MS = 600L
 
 // Navigation: Maps updates the distance every few seconds. A new instruction
 // goes out at once, distance-only updates at most this often.
@@ -60,17 +71,18 @@ class NotificationService : NotificationListenerService() {
     )
     private var collectorJob: Job? = null
 
-    private var allowedPackages = SettingsManager.defaultAllowedApps
-    private var dndEnabled = false
-    private var dndStartH = 22
-    private var dndStartM = 0
-    private var dndEndH = 7
-    private var dndEndM = 0
+    @Volatile private var allowedPackages = SettingsManager.defaultAllowedApps
+    @Volatile private var dndEnabled = false
+    @Volatile private var dndStartH = 22
+    @Volatile private var dndStartM = 0
+    @Volatile private var dndEndH = 7
+    @Volatile private var dndEndM = 0
 
     private val bleManager get() = BleForegroundService.bleManager
 
     private var mediaSessionManager: MediaSessionManager? = null
     private var activeMediaController: MediaController? = null
+    private var mediaControllers: List<MediaController> = emptyList()
     private var lastMediaPayload: String? = null
 
     // De-dupe apps that re-post the same notification text.
@@ -80,10 +92,63 @@ class NotificationService : NotificationListenerService() {
     // Per-conversation burst merging (main thread only).
     private val lastSentByKey = HashMap<String, Long>()
     private val pendingByKey = HashMap<String, Job>()
+    private val notificationRevisions = NotificationRevisions()
+    @Volatile private var listenerActive = false
 
     // The ringing call's notification (dialer, WhatsApp, …): its removal ends
     // the call on the watch, and its Decline action is what the watch presses.
     @Volatile private var activeCall: StatusBarNotification? = null
+    private var callEndJob: Job? = null
+    private var callerLookupJob: Job? = null
+    private var phoneReceiverRegistered = false
+    private val cellularStates = HashMap<Int?, String>()
+    private val phoneStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != TelephonyManager.ACTION_PHONE_STATE_CHANGED) return
+            val state = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
+            val sub = intent.getIntExtra(SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX, -1).takeIf { it >= 0 }
+            val previous = cellularStates[sub] ?: if (sub != null) cellularStates[null] else null
+            cellularStates[sub] = state
+            if (sub != null) cellularStates.remove(null) // Replace the initial aggregate snapshot.
+            if (state == TelephonyManager.EXTRA_STATE_RINGING) { reconcileCallSnapshot(); return }
+            val call = activeCall ?: return
+            val activeSub = candidate(call).subscription
+            if (isCellularCall(call) && state in setOf(TelephonyManager.EXTRA_STATE_OFFHOOK, TelephonyManager.EXTRA_STATE_IDLE) &&
+                CallSessionPolicy.cellularEndMatches(activeSub, sub, previous == TelephonyManager.EXTRA_STATE_RINGING,
+                    cellularStates.any { it.key != sub && it.value == TelephonyManager.EXTRA_STATE_RINGING })) {
+                endCall()
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun refreshCallPermissions() {
+        val allowed = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED
+        if (!allowed) { unregisterPhoneState(); return }
+        if (phoneReceiverRegistered) return
+        runCatching {
+            ContextCompat.registerReceiver(this, phoneStateReceiver, IntentFilter(TelephonyManager.ACTION_PHONE_STATE_CHANGED), ContextCompat.RECEIVER_EXPORTED)
+            phoneReceiverRegistered = true
+            val manager = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
+            val state = when (manager?.callState) {
+                TelephonyManager.CALL_STATE_RINGING -> TelephonyManager.EXTRA_STATE_RINGING
+                TelephonyManager.CALL_STATE_OFFHOOK -> TelephonyManager.EXTRA_STATE_OFFHOOK
+                else -> TelephonyManager.EXTRA_STATE_IDLE
+            }
+            cellularStates[null] = state
+        }.onFailure { Log.w(TAG, "Cannot observe phone call state", it) }
+    }
+
+    private fun isCellularCall(call: StatusBarNotification): Boolean {
+        val dialer = (getSystemService(Context.TELECOM_SERVICE) as? TelecomManager)?.defaultDialerPackage
+        return call.packageName == dialer || call.packageName in setOf("com.google.android.dialer", "com.android.dialer", "com.samsung.android.dialer")
+    }
+
+    private fun unregisterPhoneState() {
+        if (phoneReceiverRegistered) runCatching { unregisterReceiver(phoneStateReceiver) }
+        phoneReceiverRegistered = false
+        cellularStates.clear()
+    }
 
     private val activeSessionsChangedListener =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
@@ -92,7 +157,11 @@ class NotificationService : NotificationListenerService() {
 
     private val mediaControllerCallback = object : MediaController.Callback() {
         override fun onMetadataChanged(metadata: MediaMetadata?) { pushMediaState() }
-        override fun onPlaybackStateChanged(state: PlaybackState?) { pushMediaState() }
+        override fun onPlaybackStateChanged(state: PlaybackState?) { chooseActiveMediaController() }
+        override fun onSessionDestroyed() {
+            val component = ComponentName(this@NotificationService, NotificationService::class.java)
+            updateActiveMediaController(runCatching { mediaSessionManager?.getActiveSessions(component) }.getOrNull())
+        }
     }
 
     companion object {
@@ -117,6 +186,10 @@ class NotificationService : NotificationListenerService() {
         super.onListenerConnected()
         Log.d(TAG, "NotificationListenerService connected")
         instance = this
+        listenerActive = true
+        refreshCallPermissions()
+        reconcileCallSnapshot()
+        runCatching { activeNotifications }.getOrNull()?.forEach { handleNavigation(it) }
 
         collectorJob?.cancel()
         val settingsManager = SettingsManager(this)
@@ -145,6 +218,7 @@ class NotificationService : NotificationListenerService() {
                 dndStartM = snap.dndStartM
                 dndEndH = snap.dndEndH
                 dndEndM = snap.dndEndM
+                withContext(Dispatchers.Main) { reconcileCallSnapshot() }
             }
         }
 
@@ -162,27 +236,46 @@ class NotificationService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
         if (instance === this) instance = null
+        listenerActive = false
+        pendingByKey.values.forEach { it.cancel() }; pendingByKey.clear()
+        notificationRevisions.clear()
+        if (navKey != null) bleManager?.sendRaw(WatchProtocol.navigationEnded())
+        navKey = null
+        lastNavPayload = ""
+        lastNavInstruction = ""
+        unregisterPhoneState()
+        endCall()
         collectorJob?.cancel()
         collectorJob = null
         try { mediaSessionManager?.removeOnActiveSessionsChangedListener(activeSessionsChangedListener) } catch (_: Exception) {}
-        try { activeMediaController?.unregisterCallback(mediaControllerCallback) } catch (_: Exception) {}
+        mediaControllers.forEach { runCatching { it.unregisterCallback(mediaControllerCallback) } }
+        mediaControllers = emptyList()
         activeMediaController = null
+        pushMediaState()
     }
 
     private fun updateActiveMediaController(controllers: List<MediaController>?) {
-        try { activeMediaController?.unregisterCallback(mediaControllerCallback) } catch (_: Exception) {}
-        activeMediaController = controllers?.firstOrNull {
-            val s = it.playbackState?.state
-            s == PlaybackState.STATE_PLAYING || s == PlaybackState.STATE_PAUSED
-        } ?: controllers?.firstOrNull()
-        activeMediaController?.registerCallback(mediaControllerCallback)
+        mediaControllers.forEach { runCatching { it.unregisterCallback(mediaControllerCallback) } }
+        mediaControllers = controllers.orEmpty()
+        mediaControllers.forEach { runCatching { it.registerCallback(mediaControllerCallback) } }
+        chooseActiveMediaController()
+    }
+
+    private fun chooseActiveMediaController() {
+        activeMediaController = MediaSessionPolicy.choose(mediaControllers, { it.playbackState?.state },
+            PlaybackState.STATE_PLAYING, PlaybackState.STATE_PAUSED)
         pushMediaState()
     }
 
     /** Send now-playing to the watch. Skips repeats unless [force] (used on
      *  connect) — some players report playback state every second. */
     fun pushMediaState(force: Boolean = false) {
-        val controller = activeMediaController ?: return
+        val controller = activeMediaController
+        if (controller == null) {
+            val cleared = WatchProtocol.media("", "", false)
+            if (force || lastMediaPayload != cleared) { lastMediaPayload = cleared; bleManager?.sendRaw(cleared) }
+            return
+        }
         val metadata = controller.metadata
         val artist = clean(metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: "Unknown Artist")
         val title = clean(metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) ?: "Unknown Title")
@@ -218,6 +311,11 @@ class NotificationService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         val pkg = sbn.packageName ?: return
+        val source = sbn.notification
+        val revision = notificationRevisions.posted(sbn.key, listOf(source.category, source.flags,
+            source.extras.getCharSequence(Notification.EXTRA_TITLE),
+            source.extras.getCharSequence(Notification.EXTRA_TEXT),
+            source.extras.getCharSequence(Notification.EXTRA_BIG_TEXT)).joinToString("\u0000"))
         if (pkg == packageName) return  // our own camera / find-phone notices
         if (handleCall(sbn)) return
         if (handleNavigation(sbn)) return
@@ -259,14 +357,14 @@ class NotificationService : NotificationListenerService() {
         if (lastSent == null || now - lastSent > BURST_WINDOW_MS) {
             pendingByKey.remove(convKey)?.cancel()
             lastSentByKey[convKey] = now
-            forward(appName, cleanMsg)
+            forward(sbn.key, revision, pkg, missedCall, appName, cleanMsg)
         } else {
             pendingByKey.remove(convKey)?.cancel()
             pendingByKey[convKey] = serviceScope.launch(Dispatchers.Main) {
                 delay(BURST_SETTLE_MS)
                 pendingByKey.remove(convKey)
                 lastSentByKey[convKey] = SystemClock.elapsedRealtime()
-                forward(appName, cleanMsg)
+                forward(sbn.key, revision, pkg, missedCall, appName, cleanMsg)
             }
         }
         if (lastSentByKey.size > 64) {  // forget conversations that went quiet
@@ -274,15 +372,21 @@ class NotificationService : NotificationListenerService() {
         }
     }
 
-    private fun forward(appName: String, text: String) {
-        Log.d(TAG, "Forwarding: $appName | $text")
-        bleManager?.sendNotification(appName, text)
+    private fun forward(key: String, revision: Long, pkg: String, missedCall: Boolean, appName: String, text: String) {
+        fun allowed() = listenerActive && notificationRevisions.isCurrent(key, revision) && !isDndActive() && (missedCall || pkg in allowedPackages)
+        if (!allowed()) return
+        Log.d(TAG, "Forwarding notification from $pkg")
+        bleManager?.sendNotification(appName, text, key, ::allowed)
         BleForegroundService.lastNotifCallback?.invoke(appName, text)
         serviceScope.launch { SettingsManager(this@NotificationService).setLastNotif(appName, text) }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
-        if (activeCall?.key == sbn.key) endCall()  // declined, missed or hung up
+        notificationRevisions.removed(sbn.key)
+        pendingByKey.remove(sbn.key)?.cancel()
+        lastSentByKey.remove(sbn.key)
+        bleManager?.cancelNotification(sbn.key)
+        if (sbn.notification.category == Notification.CATEGORY_CALL || activeCall?.key == sbn.key) scheduleCallReconcile()
         if (navKey == sbn.key) {  // navigation stopped
             navKey = null
             lastNavInstruction = ""
@@ -350,22 +454,69 @@ class NotificationService : NotificationListenerService() {
     /** True if [sbn] is a call notification; those never go out as normal ones. */
     private fun handleCall(sbn: StatusBarNotification): Boolean {
         val n = sbn.notification
-        if (n.category != Notification.CATEGORY_CALL) return false
+        if (n.category != Notification.CATEGORY_CALL) {
+            if (activeCall?.key == sbn.key) { scheduleCallReconcile(); return true }
+            return false
+        }
         if (isIncomingCall(n)) {
-            if (activeCall?.key == sbn.key) return true  // same call, re-posted
-            if (isDndActive()) {
-                Log.d(TAG, "Call during DND window, not shown")
-                return true
-            }
+            val sub = candidate(sbn).subscription
+            val cellular = cellularStates[sub] ?: cellularStates[null]
+            if (isCellularCall(sbn) && cellular == TelephonyManager.EXTRA_STATE_OFFHOOK &&
+                cellularStates.values.none { it == TelephonyManager.EXTRA_STATE_RINGING }) return true
+            if (isDndActive()) return true
+            callEndJob?.cancel()
             activeCall = sbn
-            val caller = callerName(n)
+            callerLookupJob?.cancel()
+            val fallback = callerName(n)
             val app = appLabel(sbn.packageName)
-            Log.d(TAG, "Incoming call: $caller ($app)")
-            bleManager?.sendCall(caller, app)
-        } else if (activeCall?.key == sbn.key && isAnsweredOrOngoing(n)) {
-            endCall()  // answered: the same notification clearly became an active call
+            callerLookupJob = serviceScope.launch {
+                val saved = CallerContacts.savedName(this@NotificationService, n)
+                val caller = clean(CallAlertPolicy.displayName(saved, fallback))
+                withContext(Dispatchers.Main) {
+                    // A completed lookup must never restart an answered/removed call.
+                    if (activeCall === sbn && listenerActive && !isDndActive()) {
+                        bleManager?.sendCall(caller, app) { activeCall === sbn && listenerActive && !isDndActive() }
+                    }
+                }
+            }
+        } else if (activeCall?.packageName == sbn.packageName && isAnsweredOrOngoing(n)) {
+            // Reconcile the complete snapshot: call waiting can contain both an
+            // ongoing call and a different incoming notification from one dialer.
+            scheduleCallReconcile(if (Build.VERSION.SDK_INT >= 31 && n.extras.containsKey(Notification.EXTRA_CALL_TYPE)) 0 else CALL_RECONCILE_MS)
         }
         return true
+    }
+
+    private fun candidate(sbn: StatusBarNotification): CallSessionPolicy.Candidate {
+        val n = sbn.notification
+        val identity = CallerContacts.person(n)?.uri
+        val sub = n.extras.getInt(SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX, -1).takeIf { it >= 0 }
+        return CallSessionPolicy.Candidate(sbn.key, sbn.packageName, identity, sub,
+            isIncomingCall(n), isAnsweredOrOngoing(n), sbn.postTime)
+    }
+
+    /** Recover current calls after listener/app/watch reconnect, not old events. */
+    fun pushCallState() {
+        serviceScope.launch(Dispatchers.Main) { refreshCallPermissions(); reconcileCallSnapshot() }
+    }
+
+    private fun reconcileCallSnapshot() {
+        if (!listenerActive) return
+        val snapshot = runCatching { activeNotifications?.toList().orEmpty() }.getOrElse {
+            Log.w(TAG, "Could not reconcile call notifications", it); return
+        }
+        val calls = snapshot.filter { it.notification.category == Notification.CATEGORY_CALL }
+        val target = CallSessionPolicy.ringing(calls.map(::candidate), activeCall?.let(::candidate))
+        val incoming = calls.firstOrNull { it.key == target?.key }
+        if (incoming != null && !isDndActive()) handleCall(incoming) else endCall()
+    }
+
+    private fun scheduleCallReconcile(delayMs: Long = CALL_RECONCILE_MS) {
+        callEndJob?.cancel()
+        callEndJob = serviceScope.launch(Dispatchers.Main) {
+            delay(delayMs)
+            reconcileCallSnapshot()
+        }
     }
 
     private fun isIncomingCall(n: Notification): Boolean {
@@ -397,20 +548,14 @@ class NotificationService : NotificationListenerService() {
     }
 
     private fun callerName(n: Notification): String {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val person: Person? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                n.extras.getParcelable(Notification.EXTRA_CALL_PERSON, Person::class.java)
-            } else {
-                @Suppress("DEPRECATION") n.extras.getParcelable<Person>(Notification.EXTRA_CALL_PERSON)
-            }
-            val name = person?.name?.toString().orEmpty()
-            if (name.isNotBlank()) return clean(name)
-        }
+        val name = CallerContacts.person(n)?.name?.toString().orEmpty()
         val title = n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
-        return clean(title).ifBlank { "Unknown caller" }
+        return clean(name.ifBlank { title }).ifBlank { "Unknown caller" }
     }
 
     private fun endCall() {
+        callEndJob?.cancel()
+        callerLookupJob?.cancel()
         activeCall = null
         bleManager?.sendCallEnded()
     }
@@ -441,6 +586,13 @@ class NotificationService : NotificationListenerService() {
     override fun onDestroy() {
         super.onDestroy()
         if (instance === this) instance = null
+        listenerActive = false
+        pendingByKey.values.forEach { it.cancel() }; pendingByKey.clear()
+        notificationRevisions.clear()
+        unregisterPhoneState()
+        endCall()
+        mediaControllers.forEach { runCatching { it.unregisterCallback(mediaControllerCallback) } }
+        runCatching { mediaSessionManager?.removeOnActiveSessionsChangedListener(activeSessionsChangedListener) }
         serviceScope.cancel()
     }
 }

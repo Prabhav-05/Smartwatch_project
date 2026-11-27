@@ -18,6 +18,12 @@ import kotlinx.coroutines.tasks.await
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsManager = SettingsManager(application)
+    val appAccent = settingsManager.appAccentFlow.stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+    fun setAppAccent(value: Int) = viewModelScope.launch { settingsManager.setAppAccent(value) }
+    val appTheme = settingsManager.appThemeFlow.stateIn(viewModelScope, SharingStarted.Eagerly, 0)
+    val dynamicColors = settingsManager.dynamicColorsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+    fun setAppTheme(value: Int) = viewModelScope.launch { settingsManager.setAppTheme(value) }
+    fun setDynamicColors(value: Boolean) = viewModelScope.launch { settingsManager.setDynamicColors(value) }
 
     val allowedApps = settingsManager.allowedAppsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, SettingsManager.defaultAllowedApps)
     val weatherLat = settingsManager.weatherLatFlow.stateIn(viewModelScope, SharingStarted.Eagerly, 17.3850f)
@@ -26,6 +32,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val stepGoal = settingsManager.stepGoalFlow.stateIn(viewModelScope, SharingStarted.Eagerly, 8000)
     val vibrationStrength = settingsManager.vibrationStrengthFlow.stateIn(viewModelScope, SharingStarted.Eagerly, 70)
+    val autoBrightness = settingsManager.autoBrightnessFlow.stateIn(viewModelScope, SharingStarted.Eagerly, true)
+    fun setAutoBrightness(v: Boolean) { viewModelScope.launch { settingsManager.setAutoBrightness(v) } }
     val brightness = settingsManager.brightnessFlow.stateIn(viewModelScope, SharingStarted.Eagerly, SettingsManager.DEFAULT_BRIGHTNESS)
     val dndEnabled = settingsManager.dndEnabledFlow.stateIn(viewModelScope, SharingStarted.Eagerly, false)
     val dndStartHour = settingsManager.dndStartHourFlow.stateIn(viewModelScope, SharingStarted.Eagerly, 22)

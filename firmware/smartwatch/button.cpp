@@ -4,6 +4,7 @@
 #include "motion.h"
 #include "power.h"
 #include <Arduino.h>
+#include <atomic>
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -22,6 +23,8 @@
 static ButtonEvent pendingSerialEvent = BUTTON_NONE;
 static QueueHandle_t buttonEventQueue;
 static TaskHandle_t buttonTaskHandle;
+static std::atomic<uint32_t> heldState{0};
+static uint32_t pressGeneration = 0; // button task owns this counter
 
 // ---- Per-button state ---------------------------------------------------------
 struct Button {
@@ -93,8 +96,11 @@ static void buttonTask(void *pvParameters) {
     for (Button &b : buttons) {
       bool down = gpio_get_level(b.pin) == 0;
       if (down != b.pressed) {
+        heldState.store(0);
         b.pressed = down;
         if (down) {
+          pressGeneration += 4;
+          if (!pressGeneration) pressGeneration = 4;
           b.pressTime = now;
           b.holdEmitted = false;
         } else if (!b.holdEmitted) {
@@ -115,6 +121,7 @@ static void buttonTask(void *pvParameters) {
     }
 
     if (buttons[0].pressed && buttons[1].pressed) {
+      heldState.store(0);
       // Both down: only the two-button hold counts.
       for (Button &b : buttons) b.holdEmitted = true;
       if (!bothEmitted && now - max(buttons[0].pressTime, buttons[1].pressTime) >= USB_MODE_HOLD_MS) {
@@ -126,6 +133,7 @@ static void buttonTask(void *pvParameters) {
       for (Button &b : buttons) {
         if (b.pressed && !b.holdEmitted && now - b.pressTime >= BUTTON_LONG_PRESS_MS) {
           b.holdEmitted = true;
+          heldState.store(pressGeneration | (b.holdEvent == BUTTON_TOP_HOLD ? 1u : 2u));
           emit(b.holdEvent);
         }
       }
@@ -167,6 +175,13 @@ void buttonSetup() {
 }
 
 // ---- Tick -------------------------------------------------------------------
+
+uint32_t buttonHoldToken() {
+  const uint8_t pressed = (gpio_get_level((gpio_num_t)PIN_BUTTON) == 0 ? 1 : 0) |
+                         (gpio_get_level((gpio_num_t)PIN_BUTTON2) == 0 ? 2 : 0);
+  const uint32_t state = heldState.load();
+  return (state & 3) == pressed ? state : 0;
+}
 
 ButtonEvent buttonTick() {
   // Serial monitor shortcuts for testing without touching the hardware:

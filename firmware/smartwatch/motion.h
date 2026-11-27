@@ -23,6 +23,7 @@
 // movement (walking, typing) no longer lights the screen.
 
 void motionSetup();
+bool motionHealthy(); // fresh samples; INT wiring fault is reported separately
 // True if the chip at addr answers WHO_AM_I like an MPU6050 (or a known
 // MPU-6500-family part / clone). Tells it apart from a DS3231 at 0x68.
 bool motionIsMpuAt(uint8_t addr);
@@ -56,6 +57,11 @@ void motionLearnViewPose();
 // Something else needs the screen (notification, call): don't let lowering
 // the wrist put it to sleep.
 void motionCancelWristDown();
+
+// Tilt Maze: fresh accelerometer data without turning on the gyroscope.
+// Axis mapping can be adjusted to the physical MPU mounting in config.h.
+void motionSetGameMode(bool enabled);
+bool motionGameSample(int16_t &x, int16_t &y);
 
 // Viewing position (gravity direction × 1000 in sensor axes), for NVS.
 bool motionGetViewPose(int16_t v[3]);   // false while nothing is learned yet

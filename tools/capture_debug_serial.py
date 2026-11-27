@@ -1,80 +1,99 @@
 #!/usr/bin/env python3
-"""Capture ESP32 Serial JSON debug lines into the Cursor debug log + ingest."""
-import glob
+"""Capture local watch diagnostics; content and network ingestion are opt-in.
+
+Examples:
+  python tools/capture_debug_serial.py --port /dev/cu.usbmodem123 --seconds 20
+  python tools/capture_debug_serial.py --output diagnostics/run.jsonl
+
+No data is forwarded unless --ingest URL is explicitly supplied. Notification,
+caller and media content is redacted unless --include-content is also supplied.
+"""
+import argparse
 import json
-import sys
+import re
 import time
 import urllib.request
+import urllib.parse
+from pathlib import Path
 
-INGEST = "http://127.0.0.1:7434/ingest/5a12a7f1-c134-4870-979b-3f61f6877253"
-LOG_PATH = "/Users/prabhavuppoor/Downloads/Smartwatch project/.cursor/debug-12f26f.log"
+SENSITIVE = {"message", "text", "title", "artist", "caller", "body", "payload", "content", "contact", "phone", "data"}
 
 
-def find_port():
-    if len(sys.argv) > 1:
-        return sys.argv[1]
-    patterns = [
-        "/dev/cu.usbmodem*",
-        "/dev/cu.usbserial*",
-        "/dev/cu.wchusbserial*",
-        "/dev/cu.SLAB_USBtoUART*",
-        "/dev/cu.usb*",
-    ]
-    ports = []
-    for p in patterns:
-        ports.extend(glob.glob(p))
-    ports = sorted(set(ports))
-    if not ports:
-        print("No serial port found. Close Arduino Serial Monitor and pass the port.")
-        sys.exit(1)
+def redact(value):
+    if isinstance(value, dict):
+        return {key: "[redacted]" if str(key).lower() in SENSITIVE else redact(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [redact(item) for item in value]
+    if isinstance(value, str):
+        return redact_line(value)
+    return value
+
+
+def redact_line(line):
+    return re.sub(r"(\[BLE\]\s+(?:RX|TX)[ :]+).*", r"\1[redacted]", line)
+
+
+def find_port(explicit=None, available_ports=None):
+    if explicit:
+        return explicit
+    if available_ports is None:
+        from serial.tools import list_ports
+        available_ports = list_ports.comports()
+    ports = sorted({port.device for port in available_ports if port.vid is not None or "usb" in (port.hwid + port.description).lower()})
+    if len(ports) != 1:
+        raise SystemExit("Pass --port explicitly (no unique USB serial device found)")
     return ports[0]
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port")
+    parser.add_argument("--output", type=Path, default=Path("diagnostics/debug-capture.jsonl"))
+    parser.add_argument("--seconds", type=float, default=0, help="0 captures until Ctrl+C")
+    parser.add_argument("--include-content", action="store_true", help="Include potentially private notification/caller/media content")
+    parser.add_argument("--ingest", help="Explicit optional HTTP(S) endpoint; disabled by default")
+    args = parser.parse_args()
+    if args.ingest:
+        url = urllib.parse.urlparse(args.ingest)
+        if url.scheme not in ("http", "https") or not url.netloc or url.username or url.password:
+            parser.error("--ingest must be an HTTP(S) URL without embedded credentials")
     try:
         import serial
     except ImportError:
-        print("Need pyserial: python3 -m pip install pyserial")
-        sys.exit(1)
-
-    port = find_port()
-    print(f"Listening on {port} at 115200. Press Ctrl+C to stop.")
-    ser = serial.Serial(port, 115200, timeout=1)
-    time.sleep(0.2)
-    while True:
-        raw = ser.readline()
-        if not raw:
-            continue
-        try:
-            line = raw.decode("utf-8", errors="replace").strip()
-        except Exception:
-            continue
-        if not line:
-            continue
-        print(line)
-        if not line.startswith("{") or "12f26f" not in line:
-            continue
-        try:
-            obj = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        obj.setdefault("sessionId", "12f26f")
-        payload = json.dumps(obj).encode("utf-8")
-        with open(LOG_PATH, "a") as f:
-            f.write(payload.decode("utf-8") + "\n")
-        req = urllib.request.Request(
-            INGEST,
-            data=payload,
-            headers={
-                "Content-Type": "application/json",
-                "X-Debug-Session-Id": "12f26f",
-            },
-        )
-        try:
-            urllib.request.urlopen(req, timeout=1).read()
-        except Exception:
-            pass
+        raise SystemExit("Install pyserial first: pip install pyserial")
+    port = find_port(args.port)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    device = serial.Serial(port=None, baudrate=115200, timeout=0.5)
+    device.port = port
+    device.dtr = False
+    device.rts = False
+    with device, args.output.open("a", encoding="utf-8") as output:
+        print(f"Capturing {port} to {args.output}; content {'included' if args.include_content else 'redacted'}")
+        while not args.seconds or time.monotonic() - started < args.seconds:
+            line = device.readline().decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                record = {"line": line if args.include_content else redact_line(line)}
+            if not args.include_content:
+                record = redact(record)
+            encoded = json.dumps(record, ensure_ascii=False)
+            print(encoded)
+            output.write(encoded + "\n")
+            output.flush()
+            if args.ingest:
+                request = urllib.request.Request(args.ingest, data=encoded.encode("utf-8"), headers={"Content-Type": "application/json"})
+                try:
+                    urllib.request.urlopen(request, timeout=1).close()
+                except Exception as error:
+                    print(f"Optional ingest failed: {type(error).__name__}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
