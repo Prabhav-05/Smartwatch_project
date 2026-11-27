@@ -112,7 +112,9 @@ class BaselineTests(unittest.TestCase):
         files = dict(release.source_files())
         self.assertIn("mac/SmartWatchMac/WatchBLEManager.swift", files)
         self.assertIn("mac/build.sh", files)
-        self.assertIn("firmware/sdkconfig.defaults", files)
+        self.assertIn("firmware/platformio.ini", files)
+        self.assertNotIn("firmware/sdkconfig.defaults", files)
+        self.assertNotIn("firmware/sdkconfig.xiao", files)
         self.assertFalse(any("managed_components" in name or "/build/" in name for name in files))
         with tempfile.NamedTemporaryFile() as file:
             file.write(b"artifact"); file.flush()

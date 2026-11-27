@@ -38,7 +38,9 @@ def source_files(exclude_paths=()):
     for parent in ("firmware", "android", "mac", "case", "tools", "docs", ".github"):
         for path in sorted((ROOT / parent).rglob("*")):
             relative = path.relative_to(ROOT)
-            generated = any(part.startswith(("out.previous-", ".case-staging-")) for part in relative.parts)
+            generated = relative.as_posix() in {"firmware/sdkconfig.defaults", "firmware/sdkconfig.xiao"} or any(
+                part.startswith(("out.previous-", ".case-staging-")) for part in relative.parts
+            )
             source = path.suffix in EXTENSIONS or path.name in {"Makefile", "CMakeLists.txt", "gradlew"} or path.name.startswith("sdkconfig.")
             if path.is_file() and path.resolve() not in excluded_paths and not generated and not (set(relative.parts) & EXCLUDED) and source:
                 yield relative.as_posix(), path
