@@ -150,6 +150,14 @@ Notification access enables forwarded notifications, media metadata, and directi
 
 ## Android and Mac companions
 
+<p>
+  <img src="docs/images/companion/today.png" width="28%" alt="Android Today dashboard with sample activity and battery levels">
+  <img src="docs/images/companion/watch.png" width="28%" alt="Android Watch tab with device and display controls">
+  <img src="docs/images/companion/settings-dark.png" width="28%" alt="Android Settings tab in dark mode">
+</p>
+
+These screenshots show the companion's redesign with sample data.
+
 On Android, **Today** shows connection, activity, and weather. **Activity** shows history and goals. **Watch** has display, agenda, camera, connection, and firmware controls. **Settings** contains notification filters, quiet hours, weather location, and troubleshooting.
 
 The optional macOS companion sends now-playing information and receives media controls. See [macOS setup](mac/README.md).
